@@ -26,6 +26,127 @@ index cd3a6b6..a3d11e9 100644
              sensitivity: 1.,
              invert_mouse: false,
              camera_distance: 132.,
+diff --git a/src/texture.rs b/src/texture.rs
+index 4973d0b..e5fbf18 100644
+--- a/src/texture.rs
++++ b/src/texture.rs
+@@ -99,6 +99,79 @@ pub fn resolve(
+ }
+ 
+ pub fn decode(assets: &mut Assets, name: &str) -> Result<RgbaImage> {
++    let image = decode_full(assets, name)?;
++    if scalable(name) {
++        Ok(shrink_to_fit(image, texture_max()))
++    } else {
++        Ok(image)
++    }
++}
++
++/// Largest side kept for world and model textures; 0 keeps originals.
++/// ARM Linux handhelds default to 512 so textures fit in 1 GB of shared RAM.
++/// Override with LOOKING_GLASS_TEXTURE_MAX (for example 256, or 0 to disable).
++fn texture_max() -> u32 {
++    static MAX: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
++    *MAX.get_or_init(|| {
++        let default = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
++            512
++        } else {
++            0
++        };
++        std::env::var("LOOKING_GLASS_TEXTURE_MAX")
++            .ok()
++            .and_then(|v| v.trim().parse().ok())
++            .unwrap_or(default)
++    })
++}
++
++/// World, sky and model textures only: 2D art and font atlases keep their
++/// pixel size because layout code reads it.
++fn scalable(name: &str) -> bool {
++    let name = name.replace('\\', "/").to_ascii_lowercase();
++    ["textures/", "models/", "env/"]
++        .iter()
++        .any(|prefix| name.starts_with(prefix))
++}
++
++/// Halves the image with a 2x2 box filter until both sides fit within `max`.
++pub fn shrink_to_fit(mut image: RgbaImage, max: u32) -> RgbaImage {
++    if max == 0 {
++        return image;
++    }
++    while (u32::from(image.width) > max || u32::from(image.height) > max)
++        && (image.width > 1 || image.height > 1)
++    {
++        image = halve(&image);
++    }
++    image
++}
++
++fn halve(image: &RgbaImage) -> RgbaImage {
++    let (w, h) = (usize::from(image.width), usize::from(image.height));
++    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
++    let mut pixels = vec![0u8; nw * nh * 4];
++    for y in 0..nh {
++        for x in 0..nw {
++            for c in 0..4 {
++                let mut sum = 0u32;
++                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
++                    let sx = (2 * x + dx).min(w - 1);
++                    let sy = (2 * y + dy).min(h - 1);
++                    sum += u32::from(image.pixels[(sy * w + sx) * 4 + c]);
++                }
++                pixels[(y * nw + x) * 4 + c] = ((sum + 2) / 4) as u8;
++            }
++        }
++    }
++    RgbaImage {
++        width: nw as u16,
++        height: nh as u16,
++        pixels,
++    }
++}
++
++fn decode_full(assets: &mut Assets, name: &str) -> Result<RgbaImage> {
+     let bytes = assets.read(name)?;
+     if name.ends_with(".ftx") {
+         return decode_ftx(&bytes).with_context(|| name.to_owned());
+@@ -143,4 +216,36 @@ mod tests {
+         assert!(decode_ftx(&b).is_err());
+         assert!(decode_ftx(&[]).is_err());
+     }
++
++    #[test]
++    fn shrink_halves_until_it_fits_and_averages_pixels() {
++        let image = RgbaImage {
++            width: 4,
++            height: 2,
++            pixels: [[0, 0, 0, 255], [255, 255, 255, 255]]
++                .iter()
++                .cycle()
++                .take(8)
++                .flatten()
++                .copied()
++                .collect(),
++        };
++        let small = shrink_to_fit(image, 2);
++        assert_eq!((small.width, small.height), (2, 1));
++        assert_eq!(small.pixels, [128, 128, 128, 255, 128, 128, 128, 255]);
++        let odd = RgbaImage {
++            width: 3,
++            height: 1,
++            pixels: vec![10; 12],
++        };
++        let odd = shrink_to_fit(odd, 1);
++        assert_eq!((odd.width, odd.height), (1, 1));
++        let kept = RgbaImage {
++            width: 8,
++            height: 8,
++            pixels: vec![7; 256],
++        };
++        assert_eq!(shrink_to_fit(kept, 0).width, 8);
++        assert!(scalable("Textures/Village/Wall.ftx") && !scalable("gfx/2d/fonts/a.tga"));
++    }
+ }
 diff --git a/src/viewer.rs b/src/viewer.rs
 index 2a7bd54..2d2aef7 100644
 --- a/src/viewer.rs
