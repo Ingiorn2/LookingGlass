@@ -26,6 +26,69 @@ index cd3a6b6..a3d11e9 100644
              sensitivity: 1.,
              invert_mouse: false,
              camera_distance: 132.,
+diff --git a/src/render.rs b/src/render.rs
+index 40c29c8..d840c6f 100644
+--- a/src/render.rs
++++ b/src/render.rs
+@@ -28,6 +28,30 @@ pub use water_check::check as check_water;
+ mod camera_portal;
+ pub use billboard_check::check as check_billboards;
+ 
++/// Vertex and index capacity of one Macroquad draw call, shared by the window
++/// configuration and world batch merging so merged batches always fit.
++///
++/// Macroquad gives every draw call slot its own GPU buffers of this full size.
++/// At 60000 vertices that is about 3 MB per slot; a frame with ~150 slots then
++/// claims hundreds of MB, which a 1 GB ARM handheld with shared graphics memory
++/// cannot hold. ARM Linux builds default to 16384 vertices (~0.9 MB per slot).
++/// Override with LOOKING_GLASS_DRAWCALL_VERTICES (1024..=60000).
++pub fn draw_call_limits() -> (usize, usize) {
++    static LIMITS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
++    *LIMITS.get_or_init(|| {
++        let default = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
++            16384
++        } else {
++            60000
++        };
++        let vertices = std::env::var("LOOKING_GLASS_DRAWCALL_VERTICES")
++            .ok()
++            .and_then(|v| v.trim().parse::<usize>().ok())
++            .map_or(default, |v| v.clamp(1024, 60000));
++        (vertices, vertices * 3)
++    })
++}
++
+ pub(crate) const BLEND_COUNT: usize = 109;
+ 
+ const VERTEX: &str = r#"#version 100
+@@ -1173,8 +1197,9 @@ impl Scene {
+                     .copied()
+                     .filter(|_| !separate)
+                     .filter(|&i| {
+-                        batches[i].mesh.vertices.len() + vertices.len() < 60000
+-                            && batches[i].mesh.indices.len() + indices.len() < 180000
++                        let (max_vertices, max_indices) = draw_call_limits();
++                        batches[i].mesh.vertices.len() + vertices.len() < max_vertices
++                            && batches[i].mesh.indices.len() + indices.len() < max_indices
+                     });
+                 let bi = if let Some(i) = existing {
+                     i
+@@ -1479,6 +1504,15 @@ impl Scene {
+             }
+         }
+         println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
++        let largest = batches
++            .iter()
++            .map(|b| b.mesh.vertices.len())
++            .max()
++            .unwrap_or(0);
++        println!(
++            "Draw call limit: {} vertices; largest world batch: {largest} vertices",
++            draw_call_limits().0
++        );
+         Ok(Self {
+             camera_portals,
+             rope_shapes,
 diff --git a/src/texture.rs b/src/texture.rs
 index 4973d0b..e5fbf18 100644
 --- a/src/texture.rs
@@ -148,22 +211,28 @@ index 4973d0b..e5fbf18 100644
 +    }
  }
 diff --git a/src/viewer.rs b/src/viewer.rs
-index 2a7bd54..2d2aef7 100644
+index 2a7bd54..ad756f1 100644
 --- a/src/viewer.rs
 +++ b/src/viewer.rs
-@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
+@@ -14,7 +14,9 @@ use anyhow::{Context, Result};
  use macroquad::prelude::*;
  
  pub fn config() -> macroquad::conf::Conf {
 -    macroquad::conf::Conf {
++    let (draw_call_vertex_capacity, draw_call_index_capacity) = crate::render::draw_call_limits();
 +    #[allow(unused_mut)]
 +    let mut config = macroquad::conf::Conf {
          miniquad_conf: Conf {
              window_title: "Looking Glass".into(),
              window_width: 1200,
-@@ -26,7 +27,19 @@ pub fn config() -> macroquad::conf::Conf {
-         draw_call_vertex_capacity: 60000,
-         draw_call_index_capacity: 180000,
+@@ -23,10 +25,22 @@ pub fn config() -> macroquad::conf::Conf {
+             sample_count: 1,
+             ..Default::default()
+         },
+-        draw_call_vertex_capacity: 60000,
+-        draw_call_index_capacity: 180000,
++        draw_call_vertex_capacity,
++        draw_call_index_capacity,
          ..Default::default()
 +    };
 +    // ARM Linux handhelds (PortMaster + Westonpack): the X11 server offers only

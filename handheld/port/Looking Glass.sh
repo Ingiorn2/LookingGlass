@@ -5,8 +5,13 @@
 
 # ---- Settings you can change ----------------------------------------------
 # Largest side of world/model textures in pixels. Lower = less memory, blurrier.
-# Try 512 first, then 256. 0 keeps the original textures.
+# 512 or 256; 0 keeps the original textures.
 TEXTURE_MAX=512
+# Size of each GPU vertex buffer the renderer keeps per draw call, in vertices.
+# Lower = much less memory. 16384 by default, 8192 if memory is still short.
+# Too low cuts off big pieces of level geometry (watch "largest world batch"
+# in the log: it must stay below this number).
+DRAWCALL_VERTICES=16384
 # 1 = add temporary compressed swap in RAM (zram) while the game runs, if the
 # kernel supports it. It is removed again when the game exits.
 USE_ZRAM=1
@@ -35,7 +40,7 @@ gptk_filename="lookingglass.gptk"
 # Everything the port prints goes to log.txt next to the game files.
 > "$GAMEDIR/log.txt" && exec > >(tee "$GAMEDIR/log.txt") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX USE_ZRAM=$USE_ZRAM"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES USE_ZRAM=$USE_ZRAM"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -79,13 +84,15 @@ $ESUDO mount "$controlfolder/libs/${weston_runtime}.squashfs" "${weston_dir}"
 cd "$GAMEDIR" || exit 1
 
 # Every 2 seconds, write memory use to the log (lines start with "MEM").
+# game: VmRSS = all the game's RAM; RssAnon = its own data (heap), RssFile =
+# mapped files and code, RssShmem = shared memory (often graphics buffers).
 (
   while true; do
     sleep 2
     pid=$(pidof looking-glass 2>/dev/null)
-    rss=""
-    [ -n "$pid" ] && rss=$(awk '/VmRSS/ {printf "%d", $2 / 1024}' "/proc/${pid%% *}/status" 2>/dev/null)
-    echo "MEM $(date +%T) $(free -m | awk '/Mem:/ {printf "used=%s avail=%s", $3, $7} /Swap:/ {printf " swap_used=%s", $3}') game_rss=${rss:-?}MB"
+    game="game=?"
+    [ -n "$pid" ] && game=$(awk '/^(VmRSS|RssAnon|RssFile|RssShmem):/ {sub(":", "", $1); printf "%s=%dMB ", $1, $2 / 1024}' "/proc/${pid%% *}/status" 2>/dev/null)
+    echo "MEM $(date +%T) $(free -m | awk '/Mem:/ {printf "used=%s avail=%s", $3, $7} /Swap:/ {printf " swap_used=%s", $3}') $game"
   done
 ) &
 mem_logger=$!
@@ -97,6 +104,7 @@ $GPTOKEYB2 "looking-glass" -c "$GAMEDIR/$gptk_filename" &
 $ESUDO env CRUSTY_BLOCK_INPUT=1 \
 $weston_dir/westonwrap.sh headless noop kiosk crusty_x11egl \
 LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXTURE_MAX" \
+LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" \
 "$GAMEDIR/looking-glass" --data "$DATADIR"
 
 kill "$mem_logger" 2>/dev/null
