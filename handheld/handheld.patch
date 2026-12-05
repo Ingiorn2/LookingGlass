@@ -1,0 +1,62 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index c61e07a..56c1887 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -24,7 +24,8 @@ serde_json = { version = "=1.0.145", features = ["float_roundtrip"] }
+ # Enable serialization on the same math types used by Macroquad.
+ glam = { version = "=0.27.0", features = ["serde"] }
+ sha2 = "=0.10.9"
+-tungstenite = { version = "=0.30.0", features = ["native-tls"] }
++# "vendored" builds OpenSSL into the binary, so handhelds need no system libssl.
++tungstenite = { version = "=0.30.0", features = ["native-tls-vendored"] }
+ getrandom = "=0.3.4"
+ # Already present through ZIP; use the same pinned codec for bounded co-op state.
+ flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+diff --git a/src/preferences.rs b/src/preferences.rs
+index cd3a6b6..a3d11e9 100644
+--- a/src/preferences.rs
++++ b/src/preferences.rs
+@@ -110,7 +110,8 @@ impl Default for Preferences {
+     fn default() -> Self {
+         Self {
+             resolution: 2,
+-            fullscreen: false,
++            // Handhelds have one fixed screen, so start fullscreen there.
++            fullscreen: cfg!(all(target_os = "linux", target_arch = "aarch64")),
+             sensitivity: 1.,
+             invert_mouse: false,
+             camera_distance: 132.,
+diff --git a/src/viewer.rs b/src/viewer.rs
+index 2a7bd54..2d2aef7 100644
+--- a/src/viewer.rs
++++ b/src/viewer.rs
+@@ -14,7 +14,8 @@ use anyhow::{Context, Result};
+ use macroquad::prelude::*;
+ 
+ pub fn config() -> macroquad::conf::Conf {
+-    macroquad::conf::Conf {
++    #[allow(unused_mut)]
++    let mut config = macroquad::conf::Conf {
+         miniquad_conf: Conf {
+             window_title: "Looking Glass".into(),
+             window_width: 1200,
+@@ -26,7 +27,19 @@ pub fn config() -> macroquad::conf::Conf {
+         draw_call_vertex_capacity: 60000,
+         draw_call_index_capacity: 180000,
+         ..Default::default()
++    };
++    // ARM Linux handhelds (PortMaster + Westonpack): the X11 server offers only
++    // EGL/OpenGL ES, and the screen is 640x480. Desktop builds are unchanged.
++    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
++    {
++        let window = &mut config.miniquad_conf;
++        window.platform.linux_x11_gl = miniquad::conf::LinuxX11Gl::EGLOnly;
++        window.window_width = 640;
++        window.window_height = 480;
++        window.high_dpi = false;
++        window.fullscreen = true;
+     }
++    config
+ }
+ 
+ use crate::render::Scene;
