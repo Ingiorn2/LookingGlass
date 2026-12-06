@@ -1,0 +1,43 @@
+--- a/src/graphics/gl.rs	2006-07-24 06:21:28.000000000 +0500
++++ b/src/graphics/gl.rs	2026-12-06 03:54:19.277482022 +0400
+@@ -30,6 +30,17 @@
+     // used only as a type argument for glDrawElements and can be
+     // 1, 2 or 4
+     index_type: Option<u32>,
++    gl_usage: GLenum,
++}
++
++/// Whether `buffer_update` replaces the buffer storage instead of patching it.
++/// Drivers such as Mali copy a whole buffer that the GPU is still reading when
++/// it is patched in place ("ghosting"); fresh storage avoids that copy and only
++/// the bytes actually used are allocated. Set MINIQUAD_BUFFER_REALLOC=0 to use
++/// the original glBufferSubData path.
++fn realloc_on_update() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("MINIQUAD_BUFFER_REALLOC").map_or(true, |v| v.trim() != "0"))
+ }
+ 
+ #[derive(Debug)]
+@@ -1372,6 +1383,7 @@
+             buffer_type: type_,
+             size,
+             index_type,
++            gl_usage,
+         };
+ 
+         BufferId(self.buffers.add(buffer))
+@@ -1398,7 +1410,13 @@
+         self.cache.store_buffer_binding(gl_target);
+         self.cache
+             .bind_buffer(gl_target, buffer.gl_buf, buffer.index_type);
+-        unsafe { glBufferSubData(gl_target, 0, size as _, data.ptr as _) };
++        unsafe {
++            if realloc_on_update() {
++                glBufferData(gl_target, size as _, data.ptr as _, buffer.gl_usage);
++            } else {
++                glBufferSubData(gl_target, 0, size as _, data.ptr as _);
++            }
++        }
+         self.cache.restore_buffer_binding(gl_target);
+     }
+ 

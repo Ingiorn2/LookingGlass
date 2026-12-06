@@ -12,6 +12,36 @@ index c61e07a..56c1887 100644
  getrandom = "=0.3.4"
  # Already present through ZIP; use the same pinned codec for bounded co-op state.
  flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+diff --git a/src/frame_profile.rs b/src/frame_profile.rs
+index 77b3062..6ceb7d6 100644
+--- a/src/frame_profile.rs
++++ b/src/frame_profile.rs
+@@ -5,6 +5,25 @@ fn enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| std::env::var_os("LOOKING_GLASS_FRAME_PROFILE").is_some())
+ }
++/// Records the full wall time between consecutive frames as "frame_total",
++/// including GPU submission and presentation, which "frame_cpu" leaves out.
++pub fn tick() {
++    if !enabled() {
++        return;
++    }
++    thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
++    let now = Instant::now();
++    if let Some(previous) = LAST.with(|last| last.replace(Some(now))) {
++        let ms = (now - previous).as_secs_f64() * 1000.;
++        SAMPLES.with(|s| {
++            let mut s = s.borrow_mut();
++            let v = s.entry("frame_total").or_default();
++            if v.len() < 10000 {
++                v.push(ms);
++            }
++        });
++    }
++}
+ pub struct Span { label: &'static str, start: Option<Instant> }
+ pub fn span(label: &'static str) -> Span { Span { label, start: enabled().then(Instant::now) } }
+ impl Span { pub fn cancel(&mut self) { self.start = None; } }
 diff --git a/src/preferences.rs b/src/preferences.rs
 index cd3a6b6..a3d11e9 100644
 --- a/src/preferences.rs
@@ -211,7 +241,7 @@ index 4973d0b..e5fbf18 100644
 +    }
  }
 diff --git a/src/viewer.rs b/src/viewer.rs
-index 2a7bd54..ad756f1 100644
+index 2a7bd54..917d3df 100644
 --- a/src/viewer.rs
 +++ b/src/viewer.rs
 @@ -14,7 +14,9 @@ use anyhow::{Context, Result};
@@ -250,3 +280,11 @@ index 2a7bd54..ad756f1 100644
  }
  
  use crate::render::Scene;
+@@ -883,6 +897,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+     if crate::ui_probe::enabled() { crate::ui_probe::solo("solo-initial", &game_snapshot!()); }
+     loop {
+         crate::ui_probe::screen(if paused { "solo-paused" } else { "solo-play" }, &[], "");
++        crate::frame_profile::tick();
+         let mut frame_profile = crate::frame_profile::span("frame_cpu");
+         input.update(&preferences, window_focused());
+         let overlay_before = menu || inventory_menu || console.open || paused;

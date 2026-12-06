@@ -4,17 +4,24 @@
 # in ports/lookingglass/gamedata/base/.
 
 # ---- Settings you can change ----------------------------------------------
+# (The benchmark launchers set some of these before calling this script.)
 # Largest side of world/model textures in pixels. Lower = less memory, blurrier.
 # 512 or 256; 0 keeps the original textures.
-TEXTURE_MAX=512
+TEXTURE_MAX=${TEXTURE_MAX:-512}
 # Size of each GPU vertex buffer the renderer keeps per draw call, in vertices.
-# Lower = much less memory. 16384 by default, 8192 if memory is still short.
-# Too low cuts off big pieces of level geometry (watch "largest world batch"
-# in the log: it must stay below this number).
-DRAWCALL_VERTICES=16384
+# Lower = less memory. Too low cuts off big pieces of geometry (watch
+# "largest world batch" in the log: it must stay below this number).
+DRAWCALL_VERTICES=${DRAWCALL_VERTICES:-4096}
+# 1 = the graphics library replaces a buffer's storage on every update instead
+# of patching it in place (avoids driver copies). 0 = original behaviour.
+BUFFER_REALLOC=${BUFFER_REALLOC:-1}
 # 1 = add temporary compressed swap in RAM (zram) while the game runs, if the
 # kernel supports it. It is removed again when the game exits.
-USE_ZRAM=1
+USE_ZRAM=${USE_ZRAM:-1}
+# 1 = benchmark: load the first level, draw BENCH_FRAMES frames with no input,
+# quit, and write the engine's timing report to the log.
+BENCHMARK=${BENCHMARK:-0}
+BENCH_FRAMES=${BENCH_FRAMES:-200}
 # ---------------------------------------------------------------------------
 
 # PortMaster preamble
@@ -37,10 +44,16 @@ DATADIR="$GAMEDIR/gamedata/base"
 CONFDIR="$GAMEDIR/conf"
 gptk_filename="lookingglass.gptk"
 
-# Everything the port prints goes to log.txt next to the game files.
-> "$GAMEDIR/log.txt" && exec > >(tee "$GAMEDIR/log.txt") 2>&1
+# Everything the port prints goes to a log next to the game files:
+# log.txt for normal play, log-bench-new.txt / log-bench-old.txt for benchmarks
+# with BUFFER_REALLOC=1 / 0.
+LOGFILE="$GAMEDIR/log.txt"
+if [ "$BENCHMARK" = "1" ]; then
+  if [ "$BUFFER_REALLOC" = "0" ]; then LOGFILE="$GAMEDIR/log-bench-old.txt"; else LOGFILE="$GAMEDIR/log-bench-new.txt"; fi
+fi
+> "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES USE_ZRAM=$USE_ZRAM"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM BENCHMARK=$BENCHMARK"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -98,14 +111,30 @@ cd "$GAMEDIR" || exit 1
 mem_logger=$!
 
 # Gamepad -> keyboard/mouse, so the game sees the controls it uses on PC.
-$GPTOKEYB2 "looking-glass" -c "$GAMEDIR/$gptk_filename" &
+# Its per-event messages would flood the log, so they are discarded.
+$GPTOKEYB2 "looking-glass" -c "$GAMEDIR/$gptk_filename" > /dev/null 2>&1 &
+
+game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXTURE_MAX"
+  LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" MINIQUAD_BUFFER_REALLOC="$BUFFER_REALLOC")
+game_args=(--data "$DATADIR")
+if [ "$BENCHMARK" = "1" ]; then
+  rm -rf "$GAMEDIR/profile"
+  game_env+=(LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile")
+  game_args+=(--map gvillage --frames "$BENCH_FRAMES")
+  echo "BENCHMARK start $(date +%T): gvillage, $BENCH_FRAMES frames"
+fi
 
 # headless + crusty_x11egl = an X11 window with OpenGL ES through EGL.
 $ESUDO env CRUSTY_BLOCK_INPUT=1 \
 $weston_dir/westonwrap.sh headless noop kiosk crusty_x11egl \
-LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXTURE_MAX" \
-LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" \
-"$GAMEDIR/looking-glass" --data "$DATADIR"
+"${game_env[@]}" "$GAMEDIR/looking-glass" "${game_args[@]}"
+
+if [ "$BENCHMARK" = "1" ]; then
+  echo "BENCHMARK end $(date +%T)"
+  echo "Engine timing report (milliseconds per frame, median and 95th percentile;"
+  echo "frame_total = whole frame, frame_cpu = engine's own work):"
+  cat "$GAMEDIR/profile/gvillage.json" 2>/dev/null || echo "(no report written)"
+fi
 
 kill "$mem_logger" 2>/dev/null
 echo "Kernel messages about memory (empty = no out-of-memory kill):"
