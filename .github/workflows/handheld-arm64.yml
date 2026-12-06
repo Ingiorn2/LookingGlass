@@ -12,8 +12,8 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    # An older Debian keeps the binary compatible with older system libraries
-    # on handheld firmwares (glibc 2.31).
+    # Ubuntu 22.04 is the build environment PortMaster itself documents; an older
+    # base keeps the binary compatible with handheld firmwares (glibc 2.35).
     container: ubuntu:22.04
     env:
       DEBIAN_FRONTEND: noninteractive
@@ -32,6 +32,15 @@ jobs:
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           git apply handheld/handheld.patch
           git diff --stat
+
+      - name: Use patched miniquad (buffer updates without driver copies)
+        run: |
+          mkdir -p vendor
+          curl -sSfL https://static.crates.io/crates/miniquad/miniquad-0.4.8.crate | tar xz -C vendor
+          mv vendor/miniquad-0.4.8 vendor/miniquad
+          git apply --directory=vendor/miniquad handheld/miniquad.patch
+          printf '\n[patch.crates-io]\nminiquad = { path = "vendor/miniquad" }\n' >> Cargo.toml
+          grep -n "realloc_on_update" vendor/miniquad/src/graphics/gl.rs
 
       - name: Install Rust
         run: |
@@ -57,8 +66,8 @@ jobs:
           cp target/release/looking-glass out/ports/lookingglass/
           strip out/ports/lookingglass/looking-glass
           cp handheld/port/lookingglass/* out/ports/lookingglass/
-          cp "handheld/port/Looking Glass.sh" out/roms/Ports/
-          chmod +x out/ports/lookingglass/looking-glass "out/roms/Ports/Looking Glass.sh"
+          cp handheld/port/*.sh out/roms/Ports/
+          chmod +x out/ports/lookingglass/looking-glass out/roms/Ports/*.sh
           mkdir -p out/ports/lookingglass/gamedata/base
           echo "Copy the .pk3 files from your Looking Glass game-data/base folder here." \
             > out/ports/lookingglass/gamedata/base/PUT_PK3_FILES_HERE.txt
