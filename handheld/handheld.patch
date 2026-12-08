@@ -45,11 +45,29 @@ index 6f81a0b..2611020 100644
                          if self.cache_samples + clip.samples.len() > 32_000_000 {
                              self.resolved += u64::from(self.play_clip(clip, &request));
 diff --git a/src/environment.rs b/src/environment.rs
-index d6d6252..5735d63 100644
+index d6d6252..1e4fee5 100644
 --- a/src/environment.rs
 +++ b/src/environment.rs
-@@ -91,6 +91,11 @@ impl Atmosphere {
-             material.set_uniform(prefix, v.color);
+@@ -80,17 +80,25 @@ impl Atmosphere {
+         material.set_uniform("FogEye", camera);
+         material.set_uniform("DistanceFog", self.distance);
+         material.set_uniform("LiquidFog", self.liquid);
+-        for (i, prefix) in ["FogA", "FogB"].iter().enumerate() {
++        for (i, [name, min, max]) in [["FogA", "FogAMin", "FogAMax"], ["FogB", "FogBMin", "FogBMax"]]
++            .into_iter()
++            .enumerate()
++        {
+             let v = self.volumes.get(i).copied().unwrap_or(Volume {
+                 min: Vec3::ZERO,
+                 max: Vec3::ZERO,
+                 color: Vec4::ZERO,
+             });
+-            material.set_uniform(&format!("{prefix}Min"), v.min);
+-            material.set_uniform(&format!("{prefix}Max"), v.max);
+-            material.set_uniform(prefix, v.color);
++            material.set_uniform(min, v.min);
++            material.set_uniform(max, v.max);
++            material.set_uniform(name, v.color);
          }
      }
 +    /// Whether any fog could change a pixel: distance fog, a fog volume, or the
@@ -61,10 +79,10 @@ index d6d6252..5735d63 100644
          if self.liquid.w > 0. {
              Color::new(self.liquid.x, self.liquid.y, self.liquid.z, 1.)
 diff --git a/src/frame_profile.rs b/src/frame_profile.rs
-index 6e7f012..de12d8b 100644
+index 6e7f012..a25dbc4 100644
 --- a/src/frame_profile.rs
 +++ b/src/frame_profile.rs
-@@ -1,14 +1,250 @@
+@@ -1,14 +1,257 @@
  //! Optional local CPU profiling; inactive during ordinary play.
 +//!
 +//! Frame measurements end up in the report in three ways:
@@ -187,6 +205,12 @@ index 6e7f012..de12d8b 100644
 +    // Driver time on the CPU, wherever in the frame the batches were flushed.
 +    add("driver_upload", gpu.upload_nanos as f64 / 1e6);
 +    add("driver_draw", gpu.draw_nanos as f64 / 1e6);
++    add("driver_uniforms", gpu.uniform_nanos as f64 / 1e6);
++    add("driver_bind", gpu.bind_nanos as f64 / 1e6);
++    // Whole batch submissions: macroquad's bookkeeping plus the driver calls.
++    add("gl_flush", gpu.flush_nanos as f64 / 1e6);
++    add("n_uniform_calls", gpu.uniform_calls as f64);
++    add("n_uniform_skips", gpu.uniform_skips as f64);
 +    FRAME.with(|f| {
 +        for (label, value) in f.borrow_mut().iter_mut() {
 +            push(label, *value);
@@ -241,6 +265,7 @@ index 6e7f012..de12d8b 100644
 +        ("present", "present"),
 +        ("gpu_wait_world", "gpu"),
 +        ("n_draw_calls", "draws"),
++        ("n_transparent_draws", "tdraws"),
 +        ("n_triangles", "tris"),
 +        ("n_lights", "lights"),
 +        ("n_pickups_drawn", "pickups"),
@@ -317,7 +342,7 @@ index 6e7f012..de12d8b 100644
  pub struct Span {
      label: &'static str,
      start: Option<Instant>,
-@@ -36,14 +272,7 @@ pub fn record_interval(start: Option<Instant>) {
+@@ -36,14 +279,7 @@ pub fn record_interval(start: Option<Instant>) {
  impl Drop for Span {
      fn drop(&mut self) {
          if let Some(start) = self.start {
@@ -333,7 +358,7 @@ index 6e7f012..de12d8b 100644
          }
      }
  }
-@@ -124,8 +353,22 @@ fn distribution(v: &[f64]) -> serde_json::Value {
+@@ -124,8 +360,22 @@ fn distribution(v: &[f64]) -> serde_json::Value {
      let tail = &samples[n - n.div_ceil(100)..];
      let worst_one_percent =
          (!tail.is_empty()).then(|| tail.iter().sum::<f64>() / tail.len() as f64);
@@ -357,7 +382,7 @@ index 6e7f012..de12d8b 100644
  }
  
  pub fn report(map: &str) -> anyhow::Result<()> {
-@@ -135,7 +378,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
+@@ -135,7 +385,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
      let mut report = SAMPLES.with(|s| {
          s.borrow()
              .iter()
@@ -366,7 +391,7 @@ index 6e7f012..de12d8b 100644
              .collect::<BTreeMap<_, _>>()
      });
      LOAD.with(|s| {
-@@ -174,6 +417,31 @@ mod tests {
+@@ -174,6 +424,31 @@ mod tests {
          assert_eq!(load.stages["read"].exclusive, ms(5));
      }
  
@@ -502,8 +527,70 @@ index 7bf39ee..49662f6 100644
          if dt > 0. {
              for slot in &mut self.levels {
                  if let Some(name) = slot.ctl.take_presentation_event() { self.presentation.event(name); }
+diff --git a/src/lighting.rs b/src/lighting.rs
+index 019160b..456c507 100644
+--- a/src/lighting.rs
++++ b/src/lighting.rs
+@@ -46,6 +46,7 @@ pub fn uniforms() -> Vec<UniformDesc> {
+                 UniformDesc::new(&format!("FxColor{i}"), UniformType::Float4),
+             ]
+         })
++        .chain([UniformDesc::new("FxAny", UniformType::Float1)])
+         .collect()
+ }
+ pub fn fragment(source: &str) -> String {
+@@ -53,29 +54,42 @@ pub fn fragment(source: &str) -> String {
+     for i in 0..8 {
+         s += &format!("uniform vec4 FxLight{i}; uniform vec4 FxColor{i};\n");
+     }
+-    s += "vec3 dynamicLight(vec3 position){vec3 light=vec3(0.0);\n";
++    // FxAny is 1 exactly when some FxColor.w is set. With no light set, the
++    // eight small ifs still cost about 4 ms a frame on the RG35XX H (benchmark
++    // experiment no_lights); one branch around them all can skip that work.
++    s += "uniform float FxAny;\n";
++    s += "vec3 dynamicLight(vec3 position){vec3 light=vec3(0.0);\nif(FxAny>0.5){\n";
+     for i in 0..8 {
+         s+=&format!("if(FxColor{i}.w>0.5)light+=FxColor{i}.rgb*max(0.0,1.0-distance(position,FxLight{i}.xyz)/max(FxLight{i}.w,0.001));\n");
+     }
+-    s += "return light;}\n";
++    s += "}\nreturn light;}\n";
+     source.replace("// LIGHTS", &s)
+ }
+ pub fn apply(material: &Material, model: bool, enabled: bool) {
+     LIGHTS.with(|lights| {
+         let lights = lights.borrow();
++        // Called for every draw; fixed names avoid building sixteen strings.
++        const POSITIONS: [&str; 8] = [
++            "FxLight0", "FxLight1", "FxLight2", "FxLight3", "FxLight4", "FxLight5", "FxLight6",
++            "FxLight7",
++        ];
++        const COLORS: [&str; 8] = [
++            "FxColor0", "FxColor1", "FxColor2", "FxColor3", "FxColor4", "FxColor5", "FxColor6",
++            "FxColor7",
++        ];
++        let mut any = false;
+         for i in 0..8 {
+             let light = lights
+                 .get(i)
+                 .filter(|l| enabled && (model || !l.only_models));
++            any |= light.is_some();
+             material.set_uniform(
+-                &format!("FxLight{i}"),
++                POSITIONS[i],
+                 light.map_or(Vec4::ZERO, |l| l.position.extend(l.radius)),
+             );
+-            material.set_uniform(
+-                &format!("FxColor{i}"),
+-                light.map_or(Vec4::ZERO, |l| l.color.extend(1.)),
+-            );
++            material.set_uniform(COLORS[i], light.map_or(Vec4::ZERO, |l| l.color.extend(1.)));
+         }
++        material.set_uniform("FxAny", if any { 1_f32 } else { 0. });
+     });
+ }
+ pub fn load_art(assets: &mut Assets) -> Result<()> {
 diff --git a/src/powerups.rs b/src/powerups.rs
-index ae2549f..fec930a 100644
+index ae2549f..9e10721 100644
 --- a/src/powerups.rs
 +++ b/src/powerups.rs
 @@ -324,6 +324,16 @@ impl Art {
@@ -533,7 +620,7 @@ index ae2549f..fec930a 100644
              prop.draw_frame(
                  crate::skeletal::Transform {
                      translation: item.origin,
-@@ -374,6 +387,11 @@ impl Art {
+@@ -374,17 +387,26 @@ impl Art {
                  .total_cmp(&camera.distance_squared(a.1))
          });
          for (grade, origin) in essences {
@@ -545,6 +632,26 @@ index ae2549f..fec930a 100644
              self.essence.draw(grade, origin, atmosphere, camera, clock);
          }
          // These authored bursts live at most 3 seconds. Keep a short tail,
+         // bounded even if many items are collected between rendered frames.
+         self.collected
+             .retain(|(_, _, start)| (0. ..=4.).contains(&(clock - start)));
+-        crate::render::depth_read_only(|| {
+-            for (model, origin, start) in &self.collected {
+-                self.collection_fx[model].draw(clock - start, *origin, 0., camera, atmosphere);
+-            }
+-        });
++        // depth_read_only submits everything queued so far; without bursts
++        // that work belongs to a later submission, not to the pickups.
++        if !self.collected.is_empty() {
++            crate::render::depth_read_only(|| {
++                for (model, origin, start) in &self.collected {
++                    self.collection_fx[model].draw(clock - start, *origin, 0., camera, atmosphere);
++                }
++            });
++        }
+         gl_use_default_material();
+     }
+ }
 diff --git a/src/preferences.rs b/src/preferences.rs
 index cd3a6b6..a3d11e9 100644
 --- a/src/preferences.rs
@@ -560,7 +667,7 @@ index cd3a6b6..a3d11e9 100644
              invert_mouse: false,
              camera_distance: 132.,
 diff --git a/src/render.rs b/src/render.rs
-index 2b5445b..22c105d 100644
+index 2b5445b..9dd87b0 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -28,6 +28,30 @@ pub use water_check::check as check_water;
@@ -638,7 +745,26 @@ index 2b5445b..22c105d 100644
  struct Layer {
      spec: Stage,
      textures: Vec<Texture2D>,
-@@ -298,12 +359,64 @@ thread_local! {
+@@ -226,6 +287,18 @@ fn upload(image: texture::RgbaImage) -> Texture2D {
+     }
+     t
+ }
++/// Whether a blend only adds to what is already on screen: the destination
++/// factor is one and the source factor does not read the screen. Surfaces
++/// drawn this way give the same picture in any order among themselves.
++pub(crate) fn adds_only(b: Blend) -> bool {
++    match b {
++        Blend::Add | Blend::AlphaAdd | Blend::Invisible => true,
++        // Factor codes as in `blend`: 1 one; 0 zero, 2/3 (1-)source colour,
++        // 6/7 (1-)source alpha.
++        Blend::Factors(s, d) => d == 1 && matches!(s, 0 | 1 | 2 | 3 | 6 | 7),
++        _ => false,
++    }
++}
+ pub(crate) fn blend_index(b: Blend) -> usize {
+     match b {
+         Blend::Opaque => 0,
+@@ -298,12 +371,64 @@ thread_local! {
      static WORLD_MATERIALS: RefCell<BTreeMap<usize, Weak<Material>>> = RefCell::default();
  }
  pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
@@ -705,7 +831,7 @@ index 2b5445b..22c105d 100644
          let mut uniforms = vec![
              UniformDesc::new("AtlasGrid", UniformType::Float2),
              UniformDesc::new("Fullbright", UniformType::Float1),
-@@ -341,7 +454,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+@@ -341,7 +466,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
              )
              .map_err(|e| anyhow::anyhow!("World shader: {e:?}"))?,
          );
@@ -714,11 +840,34 @@ index 2b5445b..22c105d 100644
          Ok(material)
      })
  }
-@@ -639,7 +752,10 @@ fn draw_batch(
+@@ -507,6 +632,9 @@ fn draw_batch(
+     context: &mut DrawContext<'_>,
+ ) {
+     context.stats.batches += 1;
++    // Where world_draw goes: visibility, posing vertices, per-layer vertex
++    // colours and texture coordinates, and handing layers to the batcher.
++    let cull = crate::frame_profile::part("wb_cull");
+     let (min, max) = transform_bounds(batch.bounds.0, batch.bounds.1, transform, offset);
+     let can_cull = (context.enabled || context.required_pvs)
+         && !batch.deforms.iter().any(crate::materials::Deform::moves_vertices)
+@@ -561,6 +689,8 @@ fn draw_batch(
+         }
      }
+     context.stats.triangles += batch.mesh.indices.len() / 3 * batch.layers.len();
++    drop(cull);
++    let pose = crate::frame_profile::part("wb_pose");
+     for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
+         // Billboards use source UV corners to build geometry. Animated layer
+         // UVs from the previous frame must not move or rotate those corners.
+@@ -637,9 +767,14 @@ fn draw_batch(
+         triangles.sort_by(|a, b| distance(b).total_cmp(&distance(a)));
+         batch.mesh.indices = triangles.into_iter().flatten().collect();
+     }
++    drop(pose);
      let mut queued = Vec::new();
      for layer in &batch.layers {
 -        let material = &materials[layer.material];
++        let layer_vertices = crate::frame_profile::part("wb_layer_vertices");
 +        let solid = layer.spec.alpha_test == 0 && materials.len() >= BLEND_COUNT * 4;
 +        let fogless = FOGLESS.with(std::cell::Cell::get) && materials.len() >= BLEND_COUNT * 8;
 +        let section = usize::from(solid) + 2 * usize::from(fogless);
@@ -726,7 +875,16 @@ index 2b5445b..22c105d 100644
          for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
              let mut n = batch.normals[j];
              for deform in &batch.deforms {
-@@ -792,6 +908,7 @@ impl Scene {
+@@ -667,6 +802,8 @@ fn draw_batch(
+                 )) as u8;
+         }
+         batch.mesh.texture = Some(layer.textures[layer.spec.frame(time)].clone());
++        drop(layer_vertices);
++        let _submit = crate::frame_profile::part("wb_layer_submit");
+         if crate::render_fx::active() && batch.transparent() && !backdrop && !batch.sky {
+             if let Ok(mut pass) = crate::render_fx::pass(
+                 selected_mesh(
+@@ -792,6 +929,7 @@ impl Scene {
                  clear_background(Color::from_hex(0x303038));
                  set_camera(&camera);
                  crate::render_fx::begin_view(&camera, 0., &Atmosphere::default(), true);
@@ -734,7 +892,7 @@ index 2b5445b..22c105d 100644
                  for m in &self.bound_materials {
                      Atmosphere::default().apply(m, camera.position);
                      m.set_uniform("Fullbright", 1_f32);
-@@ -1001,6 +1118,7 @@ impl Scene {
+@@ -1001,6 +1139,7 @@ impl Scene {
              visibility: &self.map.visibility,
              stats: DrawStats::default(),
          };
@@ -742,7 +900,7 @@ index 2b5445b..22c105d 100644
          for m in &self.bound_materials {
              self.atmosphere.apply(m, camera);
              m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
-@@ -1175,8 +1293,9 @@ impl Scene {
+@@ -1175,8 +1314,9 @@ impl Scene {
                      .copied()
                      .filter(|_| !separate)
                      .filter(|&i| {
@@ -754,7 +912,7 @@ index 2b5445b..22c105d 100644
                      });
                  let bi = if let Some(i) = existing {
                      i
-@@ -1474,6 +1593,43 @@ impl Scene {
+@@ -1474,6 +1614,43 @@ impl Scene {
                  },
              );
          }
@@ -798,7 +956,7 @@ index 2b5445b..22c105d 100644
          let mut bound_materials = Vec::new();
          for material in &materials {
              if !bound_materials.iter().any(|m| Rc::ptr_eq(m, material)) {
-@@ -1481,6 +1637,15 @@ impl Scene {
+@@ -1481,6 +1658,15 @@ impl Scene {
              }
          }
          println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
@@ -814,7 +972,7 @@ index 2b5445b..22c105d 100644
          Ok(Self {
              camera_portals,
              rope_shapes,
-@@ -1586,6 +1751,7 @@ impl Scene {
+@@ -1586,6 +1772,7 @@ impl Scene {
                  .inverse();
                  let sky_transform = (0, origin - r * origin, r);
                  let plain = Atmosphere::default();
@@ -822,7 +980,7 @@ index 2b5445b..22c105d 100644
                  for m in &self.bound_materials {
                      plain.apply(m, camera);
                      m.set_uniform("Fullbright", 1_f32);
-@@ -1665,6 +1831,7 @@ impl Scene {
+@@ -1665,6 +1852,7 @@ impl Scene {
                  }
              }
          }
@@ -830,7 +988,7 @@ index 2b5445b..22c105d 100644
          for m in &self.bound_materials {
              self.atmosphere.apply(m, camera);
              m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
-@@ -1761,6 +1928,9 @@ pub fn clear_view_depth() {
+@@ -1761,6 +1949,9 @@ pub fn clear_view_depth() {
  /// Use the actual world layer shader, not a substitute, for cutout/sky/fog regressions.
  pub async fn check_layers(scene: &Scene) -> Result<()> {
      use anyhow::ensure;
@@ -841,10 +999,20 @@ index 2b5445b..22c105d 100644
      for m in &scene.materials {
          m.set_uniform("SkyFade", 0_f32);
 diff --git a/src/render_fx.rs b/src/render_fx.rs
-index 3b18b44..4be3932 100644
+index 3b18b44..56ceb3a 100644
 --- a/src/render_fx.rs
 +++ b/src/render_fx.rs
-@@ -135,6 +135,27 @@ fn same_style(a: &Pass, b: &Pass) -> bool {
+@@ -32,6 +32,9 @@ pub struct Pass {
+     pub model: bool,
+     pub appearance: Appearance,
+     pub filter_fade: f32,
++    /// The blend only adds to the screen (see render::adds_only), so the
++    /// order among such surfaces does not change the picture.
++    pub additive: bool,
+ }
+ struct Group {
+     passes: Vec<Pass>,
+@@ -135,6 +138,60 @@ fn same_style(a: &Pass, b: &Pass) -> bool {
          && a.appearance == b.appearance
          && a.filter_fade == b.filter_fade
  }
@@ -869,10 +1037,43 @@ index 3b18b44..4be3932 100644
 +        })
 +    })
 +}
++/// Within each stretch of back-to-front order where every triangle only adds
++/// light to the screen, puts triangles of the same look next to each other, so
++/// that they go to the graphics chip as one draw instead of many. Adding is
++/// order-independent and these surfaces do not write depth, so the picture
++/// stays the same. Particles of several emitters that overlap on screen are
++/// the usual case. LOOKING_GLASS_DIAG=strict_order keeps the plain order.
++fn group_additive_runs(order: &mut [(f32, usize, usize)], groups: &[Group]) {
++    use std::hash::{Hash, Hasher};
++    let keys: Vec<Option<(usize, u64)>> = groups
++        .iter()
++        .map(|g| match g.passes.as_slice() {
++            [p] if p.additive => {
++                let mut h = std::collections::hash_map::DefaultHasher::new();
++                p.mesh.texture.as_ref().map(Texture2D::raw_miniquad_id).hash(&mut h);
++                Some((Rc::as_ptr(&p.material) as usize, h.finish()))
++            }
++            _ => None,
++        })
++        .collect();
++    let mut start = 0;
++    while start < order.len() {
++        if keys[order[start].1].is_none() {
++            start += 1;
++            continue;
++        }
++        let mut end = start + 1;
++        while end < order.len() && keys[order[end].1].is_some() {
++            end += 1;
++        }
++        order[start..end].sort_by_key(|&(_, g, t)| (keys[g], g, t));
++        start = end;
++    }
++}
  fn outside(points: [Vec4; 3]) -> bool {
      (0..3).any(|axis| points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w))
  }
-@@ -217,6 +238,17 @@ pub fn finish() -> (usize, usize) {
+@@ -217,6 +274,17 @@ pub fn finish() -> (usize, usize) {
              f.projection,
          )
      });
@@ -890,6 +1091,56 @@ index 3b18b44..4be3932 100644
      // Sorting triangles rather than whole objects fixes effects on opposite sides
      // of one water surface. All layers of a triangle stay in authored order.
      let mut order = Vec::new();
+@@ -241,6 +309,11 @@ pub fn finish() -> (usize, usize) {
+         }
+     }
+     order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
++    crate::frame_profile::count("n_transparent_triangles", order.len());
++    if !crate::frame_profile::diag("strict_order") {
++        group_additive_runs(&mut order, &groups);
++    }
++    let mut runs = 0;
+     crate::render::depth_read_only(|| {
+         let mut start = 0;
+         while start < order.len() {
+@@ -266,6 +339,7 @@ pub fn finish() -> (usize, usize) {
+                     );
+                 }
+                 let indices = (0..vertices.len() as u16).collect();
++                runs += 1;
+                 draw_pass(
+                     &Pass {
+                         cutout_reference: p.cutout_reference,
+@@ -283,6 +357,7 @@ pub fn finish() -> (usize, usize) {
+                         model: p.model,
+                         appearance: p.appearance,
+                         filter_fade: p.filter_fade,
++                        additive: p.additive,
+                     },
+                     None,
+                 );
+@@ -297,11 +372,13 @@ pub fn finish() -> (usize, usize) {
+                 indices.extend_from_slice(&passes[0].mesh.indices[t * 3..t * 3 + 3]);
+             }
+             for p in passes {
++                runs += 1;
+                 draw_pass(p, Some(&indices));
+             }
+             start = end;
+         }
+     });
++    crate::frame_profile::count("n_transparent_draws", runs);
+     unsafe {
+         get_internal_gl().flush();
+     }
+@@ -372,6 +449,7 @@ fn pass_at(
+         model,
+         appearance,
+         filter_fade: 0.,
++        additive: crate::render::adds_only(stage.blend),
+     })
+ }
+ pub fn effect(mesh: &Mesh, blend: Blend) {
 diff --git a/src/texture.rs b/src/texture.rs
 index deddd25..c5b4896 100644
 --- a/src/texture.rs

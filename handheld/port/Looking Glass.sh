@@ -37,12 +37,15 @@ PLAY_PROFILE=${PLAY_PROFILE:-1}
 # keep_fog = the world shader keeps its fog maths even where the level has no
 # fog; legacy_shader = one world shader for everything, as before; slowgpu =
 # GPU_BOOST off for that run; nosync = GPU_SYNC off for that run, so the frame
-# time is what you get in play, but "gpu_wait" is not measured). Several can be combined with commas, e.g.
+# time is what you get in play, but "gpu_wait" is not measured; nocache = send
+# every shader setting to the driver on every draw, as before; strict_order =
+# draw see-through additive effects strictly back to front, as before, instead
+# of grouping same-looking ones). Several can be combined with commas, e.g.
 # "no_lights,no_fog".
 # The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
-BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync keep_fog no_lights"}
+BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync nocache strict_order no_lights"}
 # Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
 # the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
 GPU_SYNC=${GPU_SYNC:-1}
@@ -192,12 +195,15 @@ if [ "$BENCHMARK" = "1" ]; then
     esac
     sync="$GPU_SYNC"
     case ",$variant," in *,nosync,*) sync=0 ;; esac
+    uniform_cache=1
+    case ",$variant," in *,nocache,*) uniform_cache=0 ;; esac
     start_gptokeyb
     echo "BENCHMARK $variant start $(date +%T): gvillage, $BENCH_FRAMES frames"
     # BENCH_DT: every frame advances the game by 0.05 s, so all variants show
     # the same moments of the level however fast they run.
     run_game "${game_env[@]}" LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile/$variant" \
       LOOKING_GLASS_GPU_SYNC="$sync" LOOKING_GLASS_BENCH_DT=0.05 LOOKING_GLASS_DIAG="$diag" \
+      MINIQUAD_UNIFORM_CACHE="$uniform_cache" \
       "$GAMEDIR/looking-glass" "${game_args[@]}" --map gvillage --frames "$BENCH_FRAMES"
     echo "BENCHMARK $variant end $(date +%T)"
   done

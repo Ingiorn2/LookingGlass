@@ -1,5 +1,5 @@
 diff --git a/src/quad_gl.rs b/src/quad_gl.rs
-index 79c24be..6a87113 100644
+index 79c24be..7bc8fa2 100644
 --- a/src/quad_gl.rs
 +++ b/src/quad_gl.rs
 @@ -376,7 +376,9 @@ struct PipelinesStorage {
@@ -77,3 +77,16 @@ index 79c24be..6a87113 100644
          Ok(self.pipelines.make_pipeline(
              ctx,
              shader,
+@@ -676,7 +702,12 @@ impl QuadGl {
+         self.draw_calls_count = 0;
+     }
+ 
++    /// Submits the queued batches; the time goes to miniquad's frame stats.
+     pub fn draw(&mut self, ctx: &mut dyn miniquad::RenderingBackend, projection: glam::Mat4) {
++        miniquad::frame_stats::time_flush(|| self.draw_batches(ctx, projection))
++    }
++
++    fn draw_batches(&mut self, ctx: &mut dyn miniquad::RenderingBackend, projection: glam::Mat4) {
+         let white_texture = self.white_texture;
+ 
+         for _ in 0..self.draw_calls.len() - self.draw_calls_bindings.len() {
