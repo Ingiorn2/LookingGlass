@@ -1,5 +1,5 @@
 diff --git a/src/quad_gl.rs b/src/quad_gl.rs
-index 79c24be..b6e043b 100644
+index 79c24be..6a87113 100644
 --- a/src/quad_gl.rs
 +++ b/src/quad_gl.rs
 @@ -376,7 +376,9 @@ struct PipelinesStorage {
@@ -9,7 +9,7 @@ index 79c24be..b6e043b 100644
 -    const MAX_PIPELINES: usize = 32;
 +    // Raised from 32 for the handheld build: its world shader comes in two
 +    // versions (with and without cut-out transparency), each its own pipeline.
-+    const MAX_PIPELINES: usize = 64;
++    const MAX_PIPELINES: usize = 256;
      const TRIANGLES_PIPELINE: GlPipeline = GlPipeline(0);
      const LINES_PIPELINE: GlPipeline = GlPipeline(1);
      const TRIANGLES_DEPTH_PIPELINE: GlPipeline = GlPipeline(2);
@@ -22,3 +22,58 @@ index 79c24be..b6e043b 100644
              pipelines_amount: 0,
          };
  
+@@ -567,6 +569,11 @@ pub struct QuadGl {
+ 
+     batch_vertex_buffer: Vec<Vertex>,
+     batch_index_buffer: Vec<u16>,
++
++    /// Compiled shaders by their full source and interface. Materials that
++    /// differ only in blend or depth state share one GL program; uniforms are
++    /// uploaded for every draw call, so sharing does not mix their values.
++    shader_cache: Vec<(String, miniquad::ShaderId)>,
+ }
+ 
+ impl QuadGl {
+@@ -602,6 +609,7 @@ impl QuadGl {
+             batch_index_buffer: Vec::with_capacity(max_indices),
+             max_vertices,
+             max_indices,
++            shader_cache: Vec::new(),
+         }
+     }
+ 
+@@ -633,12 +641,30 @@ impl QuadGl {
+             shader_meta.images.push(texture.clone());
+         }
+ 
+-        let source = match shader {
+-            ShaderSource::Glsl { fragment, .. } => fragment,
+-            ShaderSource::Msl { program } => program,
++        let (source, key) = match shader {
++            ShaderSource::Glsl { vertex, fragment } => {
++                (fragment, format!("{vertex}\u{0}{fragment}"))
++            }
++            ShaderSource::Msl { program } => (program, program.to_string()),
+         };
++        let key = format!("{key}\u{0}{:?}\u{0}{:?}", uniforms, textures);
+         let wants_screen_texture = source.contains("_ScreenTexture");
+-        let shader = ctx.new_shader(shader, shader_meta)?;
++        let share = std::env::var("MACROQUAD_SHARE_SHADERS").map_or(true, |v| v.trim() != "0");
++        let cached = self
++            .shader_cache
++            .iter()
++            .find(|(k, _)| share && *k == key)
++            .map(|(_, id)| *id);
++        let shader = match cached {
++            Some(id) => id,
++            None => {
++                let id = ctx.new_shader(shader, shader_meta)?;
++                if share {
++                    self.shader_cache.push((key, id));
++                }
++                id
++            }
++        };
+         Ok(self.pipelines.make_pipeline(
+             ctx,
+             shader,

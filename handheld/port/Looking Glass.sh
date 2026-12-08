@@ -23,6 +23,10 @@ GPU_BOOST=${GPU_BOOST:-1}
 # 1 = add temporary compressed swap in RAM (zram) while the game runs, if the
 # kernel supports it. It is removed again when the game exits.
 USE_ZRAM=${USE_ZRAM:-1}
+# 1 = during normal play, write a "PERF" line to log.txt every 2 seconds:
+# frames per second and where the frame time went (README explains the
+# fields). Costs very little speed. 0 = off.
+PLAY_PROFILE=${PLAY_PROFILE:-1}
 # 1 = benchmark: load the first level, draw BENCH_FRAMES frames with no input,
 # quit, and write the engine's timing report to the log. It does this once per
 # entry in BENCH_VARIANTS: "base" is the normal game, the others are
@@ -30,14 +34,15 @@ USE_ZRAM=${USE_ZRAM:-1}
 # quarter of the screen, simple_shader = plain world shader, no_transparent =
 # no transparent surfaces or effects; no_discard / no_lights / no_fog = the
 # full world shader without cut-out transparency / dynamic lights / fog;
-# legacy_shader = one world shader for everything, as before the fix; slowgpu =
+# keep_fog = the world shader keeps its fog maths even where the level has no
+# fog; legacy_shader = one world shader for everything, as before; slowgpu =
 # GPU_BOOST off for that run; nosync = GPU_SYNC off for that run, so the frame
 # time is what you get in play, but "gpu_wait" is not measured). Several can be combined with commas, e.g.
 # "no_lights,no_fog".
 # The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
-BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync no_fog no_lights"}
+BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync keep_fog no_lights"}
 # Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
 # the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
 GPU_SYNC=${GPU_SYNC:-1}
@@ -69,7 +74,7 @@ LOGFILE="$GAMEDIR/log.txt"
 [ "$BENCHMARK" = "1" ] && LOGFILE="$GAMEDIR/log-bench.txt"
 > "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -208,7 +213,12 @@ if [ "$BENCHMARK" = "1" ]; then
   done
 else
   gpu_boost_on
-  run_game "${game_env[@]}" "$GAMEDIR/looking-glass" "${game_args[@]}"
+  # PLAY_PROFILE: the timing profiler runs without waiting for the graphics
+  # chip, so the game runs as in normal play; "present" then includes the wait.
+  play_env=()
+  [ "$PLAY_PROFILE" = "1" ] && play_env=(LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile/play"
+    LOOKING_GLASS_PERF_WINDOW=2 LOOKING_GLASS_GPU_SYNC=0)
+  run_game "${game_env[@]}" "${play_env[@]}" "$GAMEDIR/looking-glass" "${game_args[@]}"
 fi
 gpu_boost_off
 

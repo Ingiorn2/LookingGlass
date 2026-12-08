@@ -12,11 +12,59 @@ index 19aec99..828d816 100644
  getrandom = "=0.3.4"
  # Already present through ZIP; use the same pinned codec for bounded co-op state.
  flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+diff --git a/src/audio.rs b/src/audio.rs
+index 6f81a0b..2611020 100644
+--- a/src/audio.rs
++++ b/src/audio.rs
+@@ -1102,7 +1102,26 @@ impl Audio {
+             if !self.world_clips.contains_key(&request.path)
+                 && !self.missing.contains(&request.path)
+             {
+-                match assets.read(&request.path).and_then(decode_clip) {
++                let started = std::time::Instant::now();
++                let decoded = {
++                    let _decode = crate::frame_profile::part("audio_decode");
++                    assets.read(&request.path).and_then(decode_clip)
++                };
++                if crate::frame_profile::enabled() {
++                    if let Ok(clip) = &decoded {
++                        // Sounds first heard during play are read and decoded
++                        // here, inside the frame; this shows what that costs.
++                        crate::frame_profile::count("n_audio_decodes", 1);
++                        println!(
++                            "AUDIO decoded {} in {:.0} ms: {:.1} MB, level sound cache {:.0} MB",
++                            request.path,
++                            started.elapsed().as_secs_f64() * 1000.,
++                            clip.samples.len() as f64 * 4. / 1048576.,
++                            (self.cache_samples + clip.samples.len()) as f64 * 4. / 1048576.
++                        );
++                    }
++                }
++                match decoded {
+                     Ok(clip) => {
+                         if self.cache_samples + clip.samples.len() > 32_000_000 {
+                             self.resolved += u64::from(self.play_clip(clip, &request));
+diff --git a/src/environment.rs b/src/environment.rs
+index d6d6252..5735d63 100644
+--- a/src/environment.rs
++++ b/src/environment.rs
+@@ -91,6 +91,11 @@ impl Atmosphere {
+             material.set_uniform(prefix, v.color);
+         }
+     }
++    /// Whether any fog could change a pixel: distance fog, a fog volume, or the
++    /// liquid the camera is in.
++    pub fn fog_active(&self) -> bool {
++        self.distance.w > 0. || self.liquid.w > 0. || self.volumes.iter().any(|v| v.color.w > 0.)
++    }
+     pub fn background(&self) -> Color {
+         if self.liquid.w > 0. {
+             Color::new(self.liquid.x, self.liquid.y, self.liquid.z, 1.)
 diff --git a/src/frame_profile.rs b/src/frame_profile.rs
-index 6e7f012..a022239 100644
+index 6e7f012..de12d8b 100644
 --- a/src/frame_profile.rs
 +++ b/src/frame_profile.rs
-@@ -1,14 +1,143 @@
+@@ -1,14 +1,250 @@
  //! Optional local CPU profiling; inactive during ordinary play.
 +//!
 +//! Frame measurements end up in the report in three ways:
@@ -37,6 +85,28 @@ index 6e7f012..a022239 100644
 +thread_local! {
 +    static SAMPLES: RefCell<BTreeMap<&'static str, Vec<f64>>> = RefCell::default();
 +    static FRAME: RefCell<BTreeMap<&'static str, f64>> = RefCell::default();
++    static WINDOW: RefCell<Window> = RefCell::default();
++}
++/// Running totals for the periodic "PERF" line printed during play.
++#[derive(Default)]
++struct Window {
++    first: Option<Instant>,
++    start: Option<Instant>,
++    frames: u32,
++    /// Sum, largest value and number of samples per label.
++    values: BTreeMap<&'static str, (f64, f64, u32)>,
++}
++/// Seconds between "PERF" lines (LOOKING_GLASS_PERF_WINDOW); only while
++/// profiling.
++fn perf_window() -> Option<f64> {
++    static W: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
++    *W.get_or_init(|| {
++        enabled()
++            .then(|| std::env::var("LOOKING_GLASS_PERF_WINDOW").ok())
++            .flatten()
++            .and_then(|v| v.trim().parse::<f64>().ok())
++            .filter(|w| *w >= 0.5)
++    })
 +}
 +pub fn enabled() -> bool {
      static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -82,6 +152,15 @@ index 6e7f012..a022239 100644
 +    })
 +}
 +fn push(label: &'static str, value: f64) {
++    if perf_window().is_some() {
++        WINDOW.with(|w| {
++            let mut w = w.borrow_mut();
++            let e = w.values.entry(label).or_default();
++            e.0 += value;
++            e.1 = e.1.max(value);
++            e.2 += 1;
++        });
++    }
 +    SAMPLES.with(|s| {
 +        let mut s = s.borrow_mut();
 +        let v = s.entry(label).or_default();
@@ -114,6 +193,82 @@ index 6e7f012..a022239 100644
 +            *value = 0.;
 +        }
 +    });
++    perf_tick();
++}
++fn perf_tick() {
++    let Some(window) = perf_window() else {
++        return;
++    };
++    WINDOW.with(|w| {
++        let mut w = w.borrow_mut();
++        let now = Instant::now();
++        let first = *w.first.get_or_insert(now);
++        let Some(start) = w.start else {
++            w.start = Some(now);
++            return;
++        };
++        let elapsed = now.duration_since(start).as_secs_f64();
++        if elapsed < window {
++            w.frames += 1;
++            return;
++        }
++        let frames = w.frames + 1;
++        let time = now.duration_since(first).as_secs_f64();
++        println!("{}", perf_line(&w.values, frames, elapsed, time));
++        *w = Window {
++            first: Some(first),
++            start: Some(now),
++            ..Default::default()
++        };
++    });
++}
++/// One line for the window that just ended: frames per second, frame times,
++/// the main counts, then the slowest phases and parts (mean per frame, ms).
++fn perf_line(
++    values: &BTreeMap<&'static str, (f64, f64, u32)>,
++    frames: u32,
++    elapsed: f64,
++    time: f64,
++) -> String {
++    use std::fmt::Write;
++    let mean = |label: &str| values.get(label).map(|&(sum, _, n)| sum / f64::from(n.max(1)));
++    let mut line = format!("PERF t={time:.0}s fps={:.1}", f64::from(frames) / elapsed);
++    if let Some(&(sum, max, n)) = values.get("frame_interval") {
++        let _ = write!(line, " frame={:.1} worst={max:.0}", sum / f64::from(n.max(1)));
++    }
++    for (label, name) in [
++        ("frame_cpu", "cpu"),
++        ("present", "present"),
++        ("gpu_wait_world", "gpu"),
++        ("n_draw_calls", "draws"),
++        ("n_triangles", "tris"),
++        ("n_lights", "lights"),
++        ("n_pickups_drawn", "pickups"),
++        ("n_pickups_culled", "pickups_culled"),
++    ] {
++        if let Some(m) = mean(label) {
++            let _ = write!(line, " {name}={m:.1}");
++        }
++    }
++    let shown = [
++        "frame_interval",
++        "frame_cpu",
++        "present",
++        "gpu_wait_world",
++        "gpu_wait",
++    ];
++    let mut slow = values
++        .iter()
++        .filter(|(label, _)| !label.starts_with("n_") && !shown.contains(label))
++        .map(|(label, &(sum, _, n))| (*label, sum / f64::from(n.max(1))))
++        .filter(|(_, m)| *m >= 1.)
++        .collect::<Vec<_>>();
++    slow.sort_by(|a, b| b.1.total_cmp(&a.1));
++    line.push_str(" |");
++    for (label, m) in slow.into_iter().take(10) {
++        let _ = write!(line, " {label}={m:.1}");
++    }
++    line
 +}
 +/// Like `span`, but adds to the frame's total for `label` instead of
 +/// recording a sample of its own.
@@ -162,7 +317,7 @@ index 6e7f012..a022239 100644
  pub struct Span {
      label: &'static str,
      start: Option<Instant>,
-@@ -36,14 +165,7 @@ pub fn record_interval(start: Option<Instant>) {
+@@ -36,14 +272,7 @@ pub fn record_interval(start: Option<Instant>) {
  impl Drop for Span {
      fn drop(&mut self) {
          if let Some(start) = self.start {
@@ -178,7 +333,7 @@ index 6e7f012..a022239 100644
          }
      }
  }
-@@ -124,8 +246,22 @@ fn distribution(v: &[f64]) -> serde_json::Value {
+@@ -124,8 +353,22 @@ fn distribution(v: &[f64]) -> serde_json::Value {
      let tail = &samples[n - n.div_ceil(100)..];
      let worst_one_percent =
          (!tail.is_empty()).then(|| tail.iter().sum::<f64>() / tail.len() as f64);
@@ -202,7 +357,7 @@ index 6e7f012..a022239 100644
  }
  
  pub fn report(map: &str) -> anyhow::Result<()> {
-@@ -135,7 +271,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
+@@ -135,7 +378,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
      let mut report = SAMPLES.with(|s| {
          s.borrow()
              .iter()
@@ -211,10 +366,26 @@ index 6e7f012..a022239 100644
              .collect::<BTreeMap<_, _>>()
      });
      LOAD.with(|s| {
-@@ -174,6 +310,15 @@ mod tests {
+@@ -174,6 +417,31 @@ mod tests {
          assert_eq!(load.stages["read"].exclusive, ms(5));
      }
  
++    #[test]
++    fn perf_line_lists_rates_counts_and_slowest_parts() {
++        let values = BTreeMap::from([
++            ("frame_interval", (500., 80., 10)),
++            ("frame_cpu", (300., 50., 10)),
++            ("n_draw_calls", (900., 120., 10)),
++            ("p09a_scene", (120., 30., 10)),
++            ("p05_npcs", (5., 1., 10)),
++            ("art_pool", (40., 9., 10)),
++        ]);
++        let line = perf_line(&values, 10, 0.5, 12.);
++        assert_eq!(
++            line,
++            "PERF t=12s fps=20.0 frame=50.0 worst=80 cpu=30.0 draws=90.0 | p09a_scene=12.0 art_pool=4.0"
++        );
++    }
 +    #[test]
 +    fn counts_are_reported_without_millisecond_names() {
 +        let v = vec![3.; 40];
@@ -331,6 +502,49 @@ index 7bf39ee..49662f6 100644
          if dt > 0. {
              for slot in &mut self.levels {
                  if let Some(name) = slot.ctl.take_presentation_event() { self.presentation.event(name); }
+diff --git a/src/powerups.rs b/src/powerups.rs
+index ae2549f..fec930a 100644
+--- a/src/powerups.rs
++++ b/src/powerups.rs
+@@ -324,6 +324,16 @@ impl Art {
+             {
+                 continue;
+             }
++            // Animating and lighting a pickup costs the CPU even when it is
++            // off screen. Essences are tested below with their placed origin.
++            let skip_offscreen = |reach: f32| {
++                let off = !crate::render_fx::maybe_visible(item.origin, reach + 8.);
++                crate::frame_profile::count(
++                    if off { "n_pickups_culled" } else { "n_pickups_drawn" },
++                    1,
++                );
++                off
++            };
+             let prop = match item.kind {
+                 crate::inventory::PickupKind::Power(kind) => {
+                     &mut self.props[match kind {
+@@ -352,6 +362,9 @@ impl Art {
+                 }
+                 crate::inventory::PickupKind::Weapon(_) => continue,
+             };
++            if skip_offscreen(prop.reach()) {
++                continue;
++            }
+             prop.draw_frame(
+                 crate::skeletal::Transform {
+                     translation: item.origin,
+@@ -374,6 +387,11 @@ impl Art {
+                 .total_cmp(&camera.distance_squared(a.1))
+         });
+         for (grade, origin) in essences {
++            // Essence crystals are small; 48 units covers their glow sprites.
++            if !crate::render_fx::maybe_visible(origin, 48.) {
++                crate::frame_profile::count("n_essences_culled", 1);
++                continue;
++            }
+             self.essence.draw(grade, origin, atmosphere, camera, clock);
+         }
+         // These authored bursts live at most 3 seconds. Keep a short tail,
 diff --git a/src/preferences.rs b/src/preferences.rs
 index cd3a6b6..a3d11e9 100644
 --- a/src/preferences.rs
@@ -346,7 +560,7 @@ index cd3a6b6..a3d11e9 100644
              invert_mouse: false,
              camera_distance: 132.,
 diff --git a/src/render.rs b/src/render.rs
-index 2b5445b..059143b 100644
+index 2b5445b..22c105d 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -28,6 +28,30 @@ pub use water_check::check as check_water;
@@ -380,7 +594,7 @@ index 2b5445b..059143b 100644
  pub(crate) const BLEND_COUNT: usize = 109;
  
  const VERTEX: &str = r#"#version 100
-@@ -76,6 +100,46 @@ void main(){
+@@ -76,6 +100,43 @@ void main(){
   }
   gl_FragColor=vec4(rgb,alpha);
  }"#;
@@ -401,13 +615,10 @@ index 2b5445b..059143b 100644
 +    };
 +    knock_out("no_discard", &[("discard;", "{}")]);
 +    knock_out("no_lights", &[("rgb+=diffuse.rgb*dynamicLight(worldPosition)*Gain.rgb;", "")]);
-+    knock_out(
-+        "no_fog",
-+        &[
-+            ("float visible=fogged(vec3(1.0),1.0).r;", "float visible=1.0;"),
-+            ("else if(FogMode>=0.0)rgb=fogged(rgb,FogMode);", ""),
-+        ],
-+    );
++    if diag("no_fog") {
++        source = strip_fog(&source);
++        println!("Benchmark shader experiment no_fog");
++    }
 +    source
 +}
 +/// Benchmark-only stand-in for FRAGMENT: same inputs, no discards, cutouts,
@@ -427,11 +638,11 @@ index 2b5445b..059143b 100644
  struct Layer {
      spec: Stage,
      textures: Vec<Texture2D>,
-@@ -298,12 +362,34 @@ thread_local! {
+@@ -298,12 +359,64 @@ thread_local! {
      static WORLD_MATERIALS: RefCell<BTreeMap<usize, Weak<Material>>> = RefCell::default();
  }
  pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
-+    world_material_variant(index, true)
++    world_material_variant(index, true, true)
 +}
 +/// Whether layers without cut-out transparency use a copy of the world shader
 +/// that has no `discard`. A shader that may discard pixels keeps the GPU from
@@ -445,10 +656,37 @@ index 2b5445b..059143b 100644
 +        std::env::var("LOOKING_GLASS_SOLID_SHADER").map_or(true, |v| v.trim() != "0")
 +    }) && !crate::frame_profile::diag("legacy_shader")
 +}
++/// Whether levels that start without fog also get copies of the world shader
++/// without the fog maths. They are used only in frames where every fog is off,
++/// where they draw exactly the same picture (LOOKING_GLASS_FOGLESS_SHADER=0, or
++/// the benchmark experiments "keep_fog" and "legacy_shader", turn this off).
++fn fogless_shaders() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("LOOKING_GLASS_FOGLESS_SHADER").map_or(true, |v| v.trim() != "0")
++    }) && !crate::frame_profile::diag("legacy_shader")
++        && !crate::frame_profile::diag("keep_fog")
++}
++thread_local! {
++    /// Whether the fog just given to the world materials is all off; read by
++    /// draw_batch to pick the fog-free copies.
++    static FOGLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++fn note_fog(atmosphere: &Atmosphere) {
++    FOGLESS.with(|f| f.set(!atmosphere.fog_active()));
++}
++/// Removes the fog maths from the main of the world fragment shader. With all
++/// fog off they leave colours unchanged, so the picture stays the same.
++fn strip_fog(source: &str) -> String {
++    source
++        .replace("float visible=fogged(vec3(1.0),1.0).r;", "float visible=1.0;")
++        .replace("else if(FogMode>=0.0)rgb=fogged(rgb,FogMode);", "")
++}
 +/// `cutouts: false` builds the variant without `discard`, for layers with no
-+/// alpha test and no dissolve or ghost effect.
-+fn world_material_variant(index: usize, cutouts: bool) -> Result<Rc<Material>> {
-+    let key = index * 2 + usize::from(!cutouts);
++/// alpha test and no dissolve or ghost effect; `fog: false` the variant
++/// without fog maths, for frames without fog.
++fn world_material_variant(index: usize, cutouts: bool, fog: bool) -> Result<Rc<Material>> {
++    let key = index * 4 + usize::from(!cutouts) + 2 * usize::from(!fog);
      WORLD_MATERIALS.with(|cache| {
 -        if let Some(material) = cache.borrow().get(&index).and_then(Weak::upgrade) {
 +        if let Some(material) = cache.borrow().get(&key).and_then(Weak::upgrade) {
@@ -460,11 +698,14 @@ index 2b5445b..059143b 100644
 +        if !cutouts {
 +            source = source.replace("discard;", "{}");
 +        }
++        if !fog {
++            source = strip_fog(&source);
++        }
 +        let fragment = crate::lighting::fragment(&crate::environment::fragment(&source));
          let mut uniforms = vec![
              UniformDesc::new("AtlasGrid", UniformType::Float2),
              UniformDesc::new("Fullbright", UniformType::Float1),
-@@ -341,7 +427,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+@@ -341,7 +454,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
              )
              .map_err(|e| anyhow::anyhow!("World shader: {e:?}"))?,
          );
@@ -473,17 +714,35 @@ index 2b5445b..059143b 100644
          Ok(material)
      })
  }
-@@ -639,7 +725,8 @@ fn draw_batch(
+@@ -639,7 +752,10 @@ fn draw_batch(
      }
      let mut queued = Vec::new();
      for layer in &batch.layers {
 -        let material = &materials[layer.material];
 +        let solid = layer.spec.alpha_test == 0 && materials.len() >= BLEND_COUNT * 4;
-+        let material = &materials[layer.material + if solid { BLEND_COUNT * 2 } else { 0 }];
++        let fogless = FOGLESS.with(std::cell::Cell::get) && materials.len() >= BLEND_COUNT * 8;
++        let section = usize::from(solid) + 2 * usize::from(fogless);
++        let material = &materials[layer.material + section * BLEND_COUNT * 2];
          for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
              let mut n = batch.normals[j];
              for deform in &batch.deforms {
-@@ -1175,8 +1262,9 @@ impl Scene {
+@@ -792,6 +908,7 @@ impl Scene {
+                 clear_background(Color::from_hex(0x303038));
+                 set_camera(&camera);
+                 crate::render_fx::begin_view(&camera, 0., &Atmosphere::default(), true);
++                note_fog(&Atmosphere::default());
+                 for m in &self.bound_materials {
+                     Atmosphere::default().apply(m, camera.position);
+                     m.set_uniform("Fullbright", 1_f32);
+@@ -1001,6 +1118,7 @@ impl Scene {
+             visibility: &self.map.visibility,
+             stats: DrawStats::default(),
+         };
++        note_fog(&self.atmosphere);
+         for m in &self.bound_materials {
+             self.atmosphere.apply(m, camera);
+             m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
+@@ -1175,8 +1293,9 @@ impl Scene {
                      .copied()
                      .filter(|_| !separate)
                      .filter(|&i| {
@@ -495,30 +754,51 @@ index 2b5445b..059143b 100644
                      });
                  let bi = if let Some(i) = existing {
                      i
-@@ -1474,6 +1562,22 @@ impl Scene {
+@@ -1474,6 +1593,43 @@ impl Scene {
                  },
              );
          }
-+        if solid_shaders() {
-+            // Slots 2*BLEND_COUNT.. hold the same pipelines without `discard`;
-+            // only slots that a layer without alpha test uses get their own.
-+            for i in 0..BLEND_COUNT * 2 {
-+                let solid = batches.iter().chain(&sky_props).any(|b| {
++        // Up to four sections of 2*BLEND_COUNT slots: [full | without discard]
++        // with fog, then the same without fog (levels that start without fog).
++        // Only slots that a layer uses get their own pipeline; the rest repeat
++        // the full slot so every section can be indexed the same way.
++        let fogless = fogless_shaders() && atmosphere.distance.w <= 0. && atmosphere.volumes.is_empty();
++        if solid_shaders() || fogless {
++            let used = |i: usize, solid: bool| {
++                batches.iter().chain(&sky_props).any(|b| {
 +                    b.layers
 +                        .iter()
-+                        .any(|l| l.material == i && l.spec.alpha_test == 0)
-+                });
-+                materials.push(if solid {
-+                    world_material_variant(i, false)?
-+                } else {
-+                    materials[i].clone()
-+                });
++                        .any(|l| l.material == i && (!solid || l.spec.alpha_test == 0))
++                })
++            };
++            let sections: &[(bool, bool)] = if fogless {
++                &[(false, true), (true, false), (false, false)]
++            } else {
++                &[(false, true)]
++            };
++            for &(cutouts, fog) in sections {
++                for i in 0..BLEND_COUNT * 2 {
++                    let own = used(i, !cutouts) && (cutouts || solid_shaders());
++                    materials.push(if own {
++                        world_material_variant(i, cutouts, fog)?
++                    } else if !cutouts && !fog {
++                        // Without its own solid copy, the fog-free full copy.
++                        materials[BLEND_COUNT * 4 + i].clone()
++                    } else {
++                        materials[i].clone()
++                    });
++                }
 +            }
++            println!(
++                "World shader copies: without discard {}, without fog {}",
++                solid_shaders(),
++                fogless
++            );
 +        }
          let mut bound_materials = Vec::new();
          for material in &materials {
              if !bound_materials.iter().any(|m| Rc::ptr_eq(m, material)) {
-@@ -1481,6 +1585,15 @@ impl Scene {
+@@ -1481,6 +1637,15 @@ impl Scene {
              }
          }
          println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
@@ -534,11 +814,65 @@ index 2b5445b..059143b 100644
          Ok(Self {
              camera_portals,
              rope_shapes,
+@@ -1586,6 +1751,7 @@ impl Scene {
+                 .inverse();
+                 let sky_transform = (0, origin - r * origin, r);
+                 let plain = Atmosphere::default();
++                note_fog(&plain);
+                 for m in &self.bound_materials {
+                     plain.apply(m, camera);
+                     m.set_uniform("Fullbright", 1_f32);
+@@ -1665,6 +1831,7 @@ impl Scene {
+                 }
+             }
+         }
++        note_fog(&self.atmosphere);
+         for m in &self.bound_materials {
+             self.atmosphere.apply(m, camera);
+             m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
+@@ -1761,6 +1928,9 @@ pub fn clear_view_depth() {
+ /// Use the actual world layer shader, not a substitute, for cutout/sky/fog regressions.
+ pub async fn check_layers(scene: &Scene) -> Result<()> {
+     use anyhow::ensure;
++    // These checks apply their own fog to the materials and draw batches
++    // directly; the fog-free copies are only for frames drawn by Scene::draw.
++    FOGLESS.with(|f| f.set(false));
+     scene.bind_atlas();
+     for m in &scene.materials {
+         m.set_uniform("SkyFade", 0_f32);
 diff --git a/src/render_fx.rs b/src/render_fx.rs
-index 3b18b44..9ea7db0 100644
+index 3b18b44..4be3932 100644
 --- a/src/render_fx.rs
 +++ b/src/render_fx.rs
-@@ -217,6 +217,17 @@ pub fn finish() -> (usize, usize) {
+@@ -135,6 +135,27 @@ fn same_style(a: &Pass, b: &Pass) -> bool {
+         && a.appearance == b.appearance
+         && a.filter_fade == b.filter_fade
+ }
++/// Whether a box of half-size `radius` around `center` may be on screen in
++/// the current view; true when no view projection is known.
++pub fn maybe_visible(center: Vec3, radius: f32) -> bool {
++    FRAME.with(|f| {
++        let Some(m) = f.borrow().projection else {
++            return true;
++        };
++        let corners: [Vec4; 8] = std::array::from_fn(|i| {
++            let corner = center
++                + vec3(
++                    if i & 1 == 0 { -radius } else { radius },
++                    if i & 2 == 0 { -radius } else { radius },
++                    if i & 4 == 0 { -radius } else { radius },
++                );
++            m * corner.extend(1.)
++        });
++        !(0..3).any(|axis| {
++            corners.iter().all(|p| p[axis] < -p.w) || corners.iter().all(|p| p[axis] > p.w)
++        })
++    })
++}
+ fn outside(points: [Vec4; 3]) -> bool {
+     (0..3).any(|axis| points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w))
+ }
+@@ -217,6 +238,17 @@ pub fn finish() -> (usize, usize) {
              f.projection,
          )
      });
@@ -678,7 +1012,7 @@ index deddd25..c5b4896 100644
 +    }
  }
 diff --git a/src/viewer.rs b/src/viewer.rs
-index bb66d3d..f36317e 100644
+index bb66d3d..195d64c 100644
 --- a/src/viewer.rs
 +++ b/src/viewer.rs
 @@ -14,7 +14,9 @@ use anyhow::{Context, Result};
@@ -887,7 +1221,14 @@ index bb66d3d..f36317e 100644
          let mut transforms = interactions.transforms();
          transforms.extend(scene.world.traversal.transforms(&player));
          let rope_hand = interactions
-@@ -2958,7 +3004,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2952,13 +2998,16 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         for slot in &interactions.levels { lights.extend(slot.ctl.lights()); }
+         scene.prepare_camera_portals(&world_camera, environment_clock, fullbright, &transforms);
+         crate::lighting::select(lights, camera, &scene.world);
++        crate::frame_profile::count("n_lights", crate::lighting::count());
+         crate::render_fx::begin_view(
+             &world_camera,
+             environment_clock,
              &scene.atmosphere,
              fullbright,
          );
@@ -897,7 +1238,7 @@ index bb66d3d..f36317e 100644
          if show_alice && stats.invisible <= 0. {
              crate::lighting::shadow(&scene.world, player.feet, 22.);
          }
-@@ -2972,9 +3020,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2972,9 +3021,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              &scene.atmosphere,
              fullbright,
          );
@@ -910,7 +1251,7 @@ index bb66d3d..f36317e 100644
          power_art.draw(
              &pickups,
              &stats,
-@@ -2983,6 +3034,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2983,6 +3035,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              camera,
              pickup_clock,
          );
@@ -918,7 +1259,7 @@ index bb66d3d..f36317e 100644
          {
              scene.draw_with_particles(
                  camera,
-@@ -3030,7 +3082,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3030,7 +3083,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              hud.draw_pickups(&pickups, &stats, camera, pickup_clock);
          }
          crate::lighting::flares(camera, (target - camera).normalize_or_zero());
@@ -928,7 +1269,7 @@ index bb66d3d..f36317e 100644
          if !third_person
              && !pand_cinematic
              && !flying
-@@ -3044,6 +3098,24 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3044,6 +3099,24 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if saves_enabled {
              save_frame.update();
          }
@@ -953,7 +1294,7 @@ index bb66d3d..f36317e 100644
          set_default_camera();
          if active {
              use crate::interaction::friendly::{use_owner, UseOwner};
-@@ -3390,6 +3462,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3390,6 +3463,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                  }
              }
          }
@@ -961,7 +1302,7 @@ index bb66d3d..f36317e 100644
          if !active { frame_profile.cancel(); }
          drop(frame_profile);
          frame += 1;
-@@ -3409,7 +3482,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3409,7 +3483,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if context_before != (menu, inventory_menu, console.open, paused) {
              input.suppress();
          }
@@ -1066,4 +1407,42 @@ index 54977a5..0b38c65 100644
 +        let _dynamic = crate::frame_profile::part("village_set_dynamic");
          world.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
          Ok(())
+     }
+diff --git a/src/weapons.rs b/src/weapons.rs
+index 5283aca..dcc3036 100644
+--- a/src/weapons.rs
++++ b/src/weapons.rs
+@@ -804,6 +804,9 @@ pub(crate) struct Prop {
+     model: tan::Model,
+     meshes: Vec<Mesh>,
+     scale: f32,
++    /// Largest distance of any vertex of any frame from the model origin, at
++    /// the definition's scale; sizes the on-screen test for world pickups.
++    reach: f32,
+ }
+ fn draw_mesh(mesh: &Mesh) {
+     crate::render_fx::effect(mesh, crate::materials::Blend::AlphaAdd);
+@@ -891,13 +894,23 @@ impl Prop {
+                 texture: Some(tex),
+             });
+         }
++        let reach = model
++            .surfaces
++            .iter()
++            .flat_map(|s| s.frames.iter().flatten())
++            .fold(0_f32, |r, p| r.max(p.length()))
++            * def.scale.abs();
+         Ok(Self {
+             model,
+             _material_layers: material_layers,
+             meshes,
+             scale: def.scale,
++            reach,
+         })
+     }
++    pub(crate) fn reach(&self) -> f32 {
++        self.reach
++    }
+     pub(crate) fn point(&self, attachment: Transform, tag: &str, scale: f32) -> Vec3 {
+         attachment.point(self.model.tags.get(tag).map_or(Vec3::ZERO, |v| v[0]) * self.scale * scale)
      }
