@@ -31,11 +31,22 @@ LOOK_CURVE=${LOOK_CURVE:-2}
 # 1 = clicking the left stick switches running on and off; 0 = hold it to run
 # (or to walk, if "Always run" is on in the game's options).
 RUN_TOGGLE=${RUN_TOGGLE:-1}
-# Music in the main menu before a game starts. auto = the track the original
-# menu file names, otherwise the first level's music (log.txt says which);
-# 0 = silence; or a .mp3 / .mus path inside the game data, for example
-# sound/music/gvillage.mus.
+# Size of hint boxes ("press X to pick up", rope prompts and notices). 1 = as
+# on a PC monitor; 1.4 = larger, easier to read on the small screen.
+HINT_SCALE=${HINT_SCALE:-1.4}
+# 1 = collision of the village machinery (gears, platforms) is placed from a
+# shape prepared once (much faster). 0 = rebuilt from the map every step, as
+# the engine did originally. Only for comparing if something gets stuck there.
+FAST_MOVERS=${FAST_MOVERS:-1}
+# Music in the main menu before a game starts. auto = the menu soundtrack of
+# the original data (sound/music/intro.mus, the only one no level uses; log.txt
+# says which track played); 0 = silence; or a .mp3 / .mus path inside the game
+# data, for example sound/music/gvillage.mus.
 MENU_MUSIC=${MENU_MUSIC:-auto}
+# 1 = thunder now and then in the main menu (the original's sound/ui/thunder
+# files; the original program decides when they play, so the timing here is
+# only close to it). 0 = no thunder.
+MENU_THUNDER=${MENU_THUNDER:-1}
 # 1 = during normal play, write a "PERF" line to log.txt every 2 seconds:
 # frames per second and where the frame time went (README explains the
 # fields). Costs very little speed. 0 = off.
@@ -90,7 +101,7 @@ LOGFILE="$GAMEDIR/log.txt"
 [ "$BENCHMARK" = "1" ] && LOGFILE="$GAMEDIR/log-bench.txt"
 > "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE FAST_MOVERS=$FAST_MOVERS MENU_THUNDER=$MENU_THUNDER PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -136,12 +147,38 @@ cd "$GAMEDIR" || exit 1
 # Every 2 seconds, write memory use to the log (lines start with "MEM").
 # game: VmRSS = all the game's RAM; RssAnon = its own data (heap), RssFile =
 # mapped files and code, RssShmem = shared memory (often graphics buffers).
-# cpu/gpu = current clock in MHz: the system lowers it when a chip is idle.
+# cpu/gpu = current clock in MHz: the system lowers it when a chip is idle,
+# and also when it gets too hot. temp = temperature of each sensor in degrees
+# Celsius (cpu, gpu and so on, as the system names them).
 cpufreq=/sys/devices/system/cpu/cpu0/cpufreq
 gpufreq=$(ls -d /sys/class/devfreq/* 2>/dev/null | grep -i -E "gpu|mali" | head -n 1)
 [ -z "$gpufreq" ] && gpufreq=$(ls -d /sys/class/devfreq/* 2>/dev/null | head -n 1)
 echo "CPU clock control: governor=$(cat $cpufreq/scaling_governor 2>/dev/null) min=$(($(cat $cpufreq/scaling_min_freq 2>/dev/null || echo 0) / 1000))MHz max=$(($(cat $cpufreq/scaling_max_freq 2>/dev/null || echo 0) / 1000))MHz"
 echo "GPU clock control: ${gpufreq:-none} governor=$(cat $gpufreq/governor 2>/dev/null) min=$(($(cat $gpufreq/min_freq 2>/dev/null || echo 0) / 1000000))MHz max=$(($(cat $gpufreq/max_freq 2>/dev/null || echo 0) / 1000000))MHz"
+# Sensor names without the "_thermal_zone"-style tail, then degrees Celsius.
+temps() {
+  for zone in /sys/class/thermal/thermal_zone*; do
+    [ -r "$zone/temp" ] || continue
+    name=$(sed 's/[-_]thermal.*//; s/[-_]zone.*//' "$zone/type" 2>/dev/null)
+    printf "%s:%s " "${name:-${zone##*/}}" "$(( $(cat "$zone/temp" 2>/dev/null || echo 0) / 1000 ))"
+  done
+}
+# The temperatures at which the system starts holding the clocks down
+# ("passive") or shuts down ("critical"), once at the start.
+thermal_limits() {
+  for zone in /sys/class/thermal/thermal_zone*; do
+    [ -r "$zone/type" ] || continue
+    limits=""
+    for trip in "$zone"/trip_point_*_temp; do
+      [ -r "$trip" ] || continue
+      kind=$(cat "${trip%_temp}_type" 2>/dev/null)
+      limits="$limits $(( $(cat "$trip" 2>/dev/null || echo 0) / 1000 ))C${kind:+($kind)}"
+    done
+    echo "  $(cat "$zone/type"): now $(( $(cat "$zone/temp" 2>/dev/null || echo 0) / 1000 ))C, limits:${limits:- none listed}"
+  done
+}
+echo "Thermal sensors:"
+thermal_limits
 # GPU_BOOST: raise the GPU's lowest allowed clock to its highest, and put the
 # saved value back afterwards.
 gpu_min_saved=""
@@ -169,7 +206,7 @@ gpu_boost_off() {
     game="game=?"
     [ -n "$pid" ] && game=$(awk '/^(VmRSS|RssAnon|RssFile|RssShmem):/ {sub(":", "", $1); printf "%s=%dMB ", $1, $2 / 1024}' "/proc/${pid%% *}/status" 2>/dev/null)
     clocks="cpu=$(($(cat $cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000)) gpu=$(($(cat $gpufreq/cur_freq 2>/dev/null || echo 0) / 1000000))"
-    echo "MEM $(date +%T) $(free -m | awk '/Mem:/ {printf "used=%s avail=%s", $3, $7} /Swap:/ {printf " swap_used=%s", $3}') $clocks $game"
+    echo "MEM $(date +%T) $(free -m | awk '/Mem:/ {printf "used=%s avail=%s", $3, $7} /Swap:/ {printf " swap_used=%s", $3}') $clocks temp[ $(temps)] $game"
   done
 ) &
 mem_logger=$!
@@ -192,7 +229,9 @@ start_gptokeyb
 game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXTURE_MAX"
   LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" MINIQUAD_BUFFER_REALLOC="$BUFFER_REALLOC"
   LOOKING_GLASS_LINUX_PAD=0 LOOKING_GLASS_RUN_TOGGLE="$RUN_TOGGLE"
-  LOOKING_GLASS_MENU_MUSIC="$MENU_MUSIC")
+  LOOKING_GLASS_MENU_MUSIC="$MENU_MUSIC" LOOKING_GLASS_MENU_THUNDER="$MENU_THUNDER"
+  LOOKING_GLASS_HINT_SCALE="$HINT_SCALE"
+  LOOKING_GLASS_CACHED_SHAPES="$FAST_MOVERS")
 [ "$LOOK_CURVE" != "1" ] && game_env+=(LOOKING_GLASS_STICK_LOOK="437.5,$LOOK_CURVE")
 game_args=(--data "$DATADIR")
 

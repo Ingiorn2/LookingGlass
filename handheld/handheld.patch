@@ -13,44 +13,64 @@ index 19aec99..828d816 100644
  # Already present through ZIP; use the same pinned codec for bounded co-op state.
  flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 diff --git a/src/audio.rs b/src/audio.rs
-index 6f81a0b..e76c5b8 100644
+index 6f81a0b..701940a 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
-@@ -376,6 +376,86 @@ fn add_map_speaker(speakers: &mut Vec<Speaker>, speaker: Speaker, relocated: boo
+@@ -376,6 +376,109 @@ fn add_map_speaker(speakers: &mut Vec<Speaker>, speaker: Speaker, relocated: boo
          speakers.push(speaker);
      }
  }
-+/// The track for the front-end menu and where it came from (for the log).
-+fn front_track(assets: &mut Assets) -> Result<Option<(String, &'static str)>> {
++/// The track for the front-end menu, its volume, and where it came from (for
++/// the log).
++fn front_track(assets: &mut Assets) -> Result<Option<(String, f32, &'static str)>> {
 +    let choice = std::env::var("LOOKING_GLASS_MENU_MUSIC").unwrap_or_else(|_| "auto".into());
 +    let choice = choice.trim();
 +    if matches!(choice, "0" | "off" | "none") {
 +        return Ok(None);
 +    }
 +    if choice != "auto" {
-+        return Ok(music_file(assets, choice)?.map(|p| (p, "chosen in the launcher")));
++        return Ok(music_file(assets, choice)?.map(|(p, v)| (p, v, "chosen in the launcher")));
 +    }
 +    if assets.contains("ui/main.urc") {
 +        let data = assets.read("ui/main.urc")?;
 +        let (text, _, _) = encoding_rs::WINDOWS_1252.decode(&data);
 +        for name in menu_file_tracks(&text) {
-+            if let Some(path) = music_file(assets, &name)? {
-+                return Ok(Some((path, "named in ui/main.urc")));
++            if let Some((path, volume)) = music_file(assets, &name)? {
++                return Ok(Some((path, volume, "named in ui/main.urc")));
 +            }
 +        }
 +    }
-+    let mut soundtracks = assets
-+        .names()
-+        .filter(|n| n.starts_with("sound/music/") && n.ends_with(".mus"))
-+        .map(str::to_owned)
-+        .collect::<Vec<_>>();
-+    soundtracks.sort();
-+    println!(
-+        "Menu music: ui/main.urc names no track; soundtrack files: {}",
-+        soundtracks.join(" ")
-+    );
-+    Ok(music_file(assets, "sound/music/gvillage.mus")?
-+        .map(|p| (p, "the first level's music; the menu file names none")))
++    // Every other soundtrack file belongs to a map of the same name; intro.mus
++    // belongs to none, so it is the one the original program plays before a
++    // game starts.
++    Ok(music_file(assets, FRONT_SOUNDTRACK)?
++        .map(|(p, v)| (p, v, "sound/music/intro.mus, the soundtrack of no map")))
++}
++const FRONT_SOUNDTRACK: &str = "sound/music/intro.mus";
++/// Thunder the original program plays over the main menu; no data file names
++/// these sounds, so their timing here is an approximation.
++const MENU_THUNDER: [&str; 3] = [
++    "sound/ui/thunder_1.wav",
++    "sound/ui/thunder_2.wav",
++    "sound/ui/thunder_3.wav",
++];
++fn menu_thunder_enabled() -> bool {
++    std::env::var("LOOKING_GLASS_MENU_THUNDER")
++        .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "none"))
++}
++/// Seconds until the next menu thunderclap: 8 to 20, from a small
++/// pseudo-random sequence.
++fn thunder_delay(seed: &mut u64) -> f32 {
++    *seed ^= *seed << 13;
++    *seed ^= *seed >> 7;
++    *seed ^= *seed << 17;
++    8. + (*seed % 12_000) as f32 / 1000.
++}
++struct Thunder {
++    sounds: Vec<Arc<[u8]>>,
++    seed: u64,
++    next: std::time::Instant,
++    playing: Vec<Sink>,
 +}
 +/// Music the original menu file may start when it opens: .mp3 or .mus files,
 +/// a "soundtrack <name>" command, or .wav files under sound/music/ (menu
@@ -85,53 +105,81 @@ index 6f81a0b..e76c5b8 100644
 +    }
 +    found
 +}
-+/// A playable track for a name: an .mp3/.wav in the data (also tried under
-+/// sound/), or the "normal" (else first) cue of a .mus soundtrack.
-+fn music_file(assets: &mut Assets, name: &str) -> Result<Option<String>> {
++/// A playable track and its volume for a name: an .mp3/.wav in the data
++/// (also tried under sound/), or the "normal" (else first) cue of a .mus
++/// soundtrack.
++fn music_file(assets: &mut Assets, name: &str) -> Result<Option<(String, f32)>> {
 +    let name = name.trim().trim_start_matches('/').replace('\\', "/").to_lowercase();
 +    let candidates = [name.clone(), format!("sound/{name}")];
 +    let Some(path) = candidates.into_iter().find(|c| assets.contains(c)) else {
 +        return Ok(None);
 +    };
 +    if !path.ends_with(".mus") {
-+        return Ok(Some(path));
++        return Ok(Some((path, 1.)));
 +    }
 +    let mut cues = music_cues(std::str::from_utf8(&assets.read(&path)?)?)?;
 +    let cue = cues.remove("normal").or_else(|| cues.into_values().next());
-+    Ok(cue.map(|c| c.path).filter(|p| assets.contains(p)))
++    Ok(cue
++        .filter(|c| assets.contains(&c.path))
++        .map(|c| (c.path, c.volume)))
 +}
  fn level_spec(assets: &mut Assets, name: &str, map: &Bsp) -> Result<LevelAudio> {
      let mut level = LevelAudio::default();
      // tower3 explicitly reuses hedge1 in the authored map soundtrack command.
-@@ -634,6 +714,9 @@ pub struct Audio {
+@@ -634,6 +737,12 @@ pub struct Audio {
      playback: Option<Playback>,
      voice: Option<Sink>,
      music: Option<(Sink, Music)>,
 +    /// Music of the front-end main menu, before any game exists. It keeps
 +    /// playing while the menu pauses everything else.
 +    front: Option<Sink>,
++    /// The front-end track's own volume (its soundtrack cue's "volume").
++    front_gain: f32,
++    thunder: Option<Thunder>,
      emitters: Vec<Emitter>,
      effects: Vec<Effect>,
      pending: Vec<Request>,
-@@ -688,6 +771,7 @@ impl Audio {
+@@ -688,6 +797,9 @@ impl Audio {
              playback,
              voice: None,
              music: None,
 +            front: None,
++            front_gain: 1.,
++            thunder: None,
              emitters: Vec::new(),
              effects: Vec::new(),
              pending: Vec::new(),
-@@ -870,6 +954,9 @@ impl Audio {
+@@ -870,6 +982,29 @@ impl Audio {
          self.fade_elapsed += dt;
          self.reaction_gate.tick(dt);
          let master = if self.settings.muted { 0. } else { 1. };
 +        if let Some(sink) = &self.front {
-+            sink.set_volume(master * self.settings.music);
++            sink.set_volume(master * self.settings.music * self.front_gain);
++        }
++        if let Some(thunder) = &mut self.thunder {
++            thunder.playing.retain(|sink| !sink.empty());
++            let now = std::time::Instant::now();
++            if now >= thunder.next && !thunder.sounds.is_empty() {
++                let pick = (thunder.seed % thunder.sounds.len() as u64) as usize;
++                let delay = thunder_delay(&mut thunder.seed);
++                thunder.next = now + Duration::from_secs_f32(delay);
++                if let Some(playback) = &self.playback {
++                    let sink = playback.sink();
++                    sink.set_volume(master * self.settings.effects);
++                    match Decoder::new(Cursor::new(thunder.sounds[pick].clone())) {
++                        Ok(clip) => {
++                            sink.append(clip);
++                            thunder.playing.push(sink);
++                        }
++                        Err(e) => eprintln!("Menu thunder unavailable: {e:#}"),
++                    }
++                }
++            }
 +        }
          if let Some((sink, music)) = &self.music {
              set_paused(sink, paused);
              let fade = if music.fade > 0. {
-@@ -1102,7 +1189,26 @@ impl Audio {
+@@ -1102,7 +1237,26 @@ impl Audio {
              if !self.world_clips.contains_key(&request.path)
                  && !self.missing.contains(&request.path)
              {
@@ -159,23 +207,60 @@ index 6f81a0b..e76c5b8 100644
                      Ok(clip) => {
                          if self.cache_samples + clip.samples.len() > 32_000_000 {
                              self.resolved += u64::from(self.play_clip(clip, &request));
-@@ -1353,6 +1459,46 @@ impl Audio {
+@@ -1353,6 +1507,85 @@ impl Audio {
          self.music = Some((sink, cue));
          Ok(())
      }
-+    /// Starts (`on`) or stops the front-end main menu's music. The track is
-+    /// LOOKING_GLASS_MENU_MUSIC: "auto" (default) takes the one the original
-+    /// ui/main.urc names, else the first level's music; "0" means none; any
-+    /// other value is a .mp3 or .mus path inside the game data.
++    /// Starts (`on`) or stops the front-end main menu's music and thunder.
++    /// The track is LOOKING_GLASS_MENU_MUSIC: "auto" (default) takes the one
++    /// the original ui/main.urc names, else the soundtrack of no map
++    /// (intro.mus); "0" means none; any other value is a .mp3 or .mus path
++    /// inside the game data. LOOKING_GLASS_MENU_THUNDER=0 turns the thunder
++    /// off.
 +    pub fn front_music(&mut self, assets: &mut Assets, on: bool) {
 +        if !on {
 +            if let Some(sink) = self.front.take() {
 +                sink.stop();
 +            }
++            // Let a thunderclap that is already sounding fade out by itself.
++            if let Some(thunder) = self.thunder.take() {
++                for sink in thunder.playing {
++                    sink.detach();
++                }
++            }
 +            return;
 +        }
-+        if self.front.is_some() || self.playback.is_none() {
++        if self.front.is_some() || self.thunder.is_some() || self.playback.is_none() {
 +            return;
++        }
++        if menu_thunder_enabled() {
++            let sounds = MENU_THUNDER
++                .iter()
++                .filter_map(|&path| {
++                    if assets.contains(path) {
++                        assets.read(path).ok()
++                    } else {
++                        None
++                    }
++                })
++                .map(Arc::from)
++                .collect::<Vec<Arc<[u8]>>>();
++            if sounds.is_empty() {
++                println!("Menu thunder: no thunder sounds in the game data");
++            } else {
++                println!("Menu thunder: {} sounds, one every 8-20 s", sounds.len());
++                let mut seed = std::time::SystemTime::now()
++                    .duration_since(std::time::UNIX_EPOCH)
++                    .map_or(0x9e37_79b9, |d| d.as_nanos() as u64)
++                    | 1;
++                let first = 2. + thunder_delay(&mut seed) / 4.;
++                self.thunder = Some(Thunder {
++                    sounds,
++                    seed,
++                    next: std::time::Instant::now() + Duration::from_secs_f32(first),
++                    playing: Vec::new(),
++                });
++            }
 +        }
 +        let track = match front_track(assets) {
 +            Ok(Some(track)) => track,
@@ -191,14 +276,16 @@ index 6f81a0b..e76c5b8 100644
 +        let started = (|| -> Result<Sink> {
 +            let bytes = assets.read(&track.0)?;
 +            let sink = self.playback.as_ref().unwrap().sink();
-+            sink.set_volume(if self.settings.muted { 0. } else { self.settings.music });
++            let master = if self.settings.muted { 0. } else { 1. };
++            sink.set_volume(master * self.settings.music * track.1);
 +            sink.append(Decoder::new_looped(Cursor::new(bytes))?);
 +            Ok(sink)
 +        })();
 +        match started {
 +            Ok(sink) => {
-+                println!("Menu music: {} ({})", track.0, track.1);
++                println!("Menu music: {} at volume {:.2} ({})", track.0, track.1, track.2);
 +                self.front = Some(sink);
++                self.front_gain = track.1;
 +            }
 +            Err(e) => eprintln!("Menu music {} unavailable: {e:#}", track.0),
 +        }
@@ -206,6 +293,111 @@ index 6f81a0b..e76c5b8 100644
      pub fn stop_voice(&mut self) {
          if let Some(sink) = self.voice.take() {
              sink.stop();
+@@ -1835,6 +2068,13 @@ pub fn test_output(assets: &mut Assets, name: &str) -> Result<()> {
+ mod tests {
+     use super::*;
+     #[test]
++    fn menu_thunder_waits_eight_to_twenty_seconds() {
++        let mut seed = 0x1234_5678_9abc_def1;
++        let delays: Vec<f32> = (0..2000).map(|_| thunder_delay(&mut seed)).collect();
++        assert!(delays.iter().all(|d| (8.0..20.0).contains(d)));
++        assert!(delays.iter().any(|d| *d < 10.) && delays.iter().any(|d| *d > 18.));
++    }
++    #[test]
+     fn changing_listener_clears_personal_reactions_without_stopping_shared_audio() {
+         let mut audio = Audio::new(true, None);
+         let (voice, _voice_output) = Sink::new_idle();
+diff --git a/src/character.rs b/src/character.rs
+index ac32659..fb1bb7d 100644
+--- a/src/character.rs
++++ b/src/character.rs
+@@ -15,7 +15,7 @@ use macroquad::{
+ };
+ use std::collections::BTreeMap;
+ 
+-pub(crate) const CLIPS: [&str; 32] = [
++pub(crate) const CLIPS: [&str; 33] = [
+     "idle_base_01",
+     "walk_nowep",
+     "run_nowep",
+@@ -48,7 +48,11 @@ pub(crate) const CLIPS: [&str; 32] = [
+     "ledge_pullup",
+     "rope_climb_up_left",
+     "rope_climb_down_right",
++    // Riding steam: the original THERMAL state (alice_legs.st).
++    "float",
+ ];
++/// Index of "float" in `CLIPS`.
++const FLOAT_CLIP: usize = 32;
+ 
+ fn rope_pair(index: usize) -> Option<usize> {
+     match index {
+@@ -102,6 +106,7 @@ enum Motion {
+     Airship,
+     Hang,
+     PullUp,
++    Float,
+ }
+ impl Motion {
+     fn index(self) -> usize {
+@@ -120,6 +125,7 @@ impl Motion {
+                 | Self::Cart
+                 | Self::Airship
+                 | Self::Hang
++                | Self::Float
+         )
+     }
+ }
+@@ -297,6 +303,11 @@ impl Animator {
+             } else {
+                 Motion::Tread
+             }
++        } else if player.steam || (self.motion == Motion::Float && !player.grounded) {
++            // In steam Alice floats with her skirt billowing; like the
++            // original THERMAL state she keeps floating after leaving the
++            // steam until she stands on the ground again.
++            Motion::Float
+         } else if !player.grounded {
+             if jump
+                 || (self.motion == Motion::Takeoff && self.time < self.clips[3].duration() - 0.05)
+@@ -348,6 +359,7 @@ impl Animator {
+             },
+             Motion::Cart => 20,
+             Motion::Airship => 21,
++            Motion::Float => FLOAT_CLIP,
+             Motion::Swim => 11,
+             Motion::Tread => {
+                 if self.unarmed {
+@@ -2940,6 +2952,29 @@ mod tests {
+         assert_eq!(a.motion, Motion::Idle);
+     }
+     #[test]
++    fn steam_floats_until_alice_lands_outside_it() {
++        assert_eq!(CLIPS[FLOAT_CLIP], "float");
++        let mut a = animator();
++        let mut p = Player::new(Vec3::ZERO);
++        p.grounded = true;
++        a.reset(&p);
++        p.grounded = false;
++        p.steam = true;
++        a.update(0.1, &p, false);
++        assert_eq!(a.motion, Motion::Float);
++        assert_eq!(a.sound_clip, Some(FLOAT_CLIP));
++        // Drifting out of the steam keeps the float pose in the air.
++        p.steam = false;
++        p.velocity = -Vec3::Z * 100.;
++        p.feet += p.velocity * 0.1;
++        a.update(0.1, &p, false);
++        assert_eq!(a.motion, Motion::Float);
++        p.velocity = Vec3::ZERO;
++        p.grounded = true;
++        a.update(0.1, &p, false);
++        assert_eq!(a.motion, Motion::Idle);
++    }
++    #[test]
+     fn following_camera_stops_before_walls_and_hides_skin_when_cramped() {
+         let wall = World::fixture(&[(vec3(-60., -100., -100.), vec3(-50., 100., 100.))]);
+         let (camera, target, visible) = follow_camera(&wall, Vec3::ZERO, Vec3::X);
 diff --git a/src/environment.rs b/src/environment.rs
 index d6d6252..1e4fee5 100644
 --- a/src/environment.rs
@@ -241,10 +433,10 @@ index d6d6252..1e4fee5 100644
          if self.liquid.w > 0. {
              Color::new(self.liquid.x, self.liquid.y, self.liquid.z, 1.)
 diff --git a/src/frame_profile.rs b/src/frame_profile.rs
-index 6e7f012..a25dbc4 100644
+index 6e7f012..e5a7a79 100644
 --- a/src/frame_profile.rs
 +++ b/src/frame_profile.rs
-@@ -1,14 +1,257 @@
+@@ -1,14 +1,285 @@
  //! Optional local CPU profiling; inactive during ordinary play.
 +//!
 +//! Frame measurements end up in the report in three ways:
@@ -266,6 +458,9 @@ index 6e7f012..a25dbc4 100644
 +    static SAMPLES: RefCell<BTreeMap<&'static str, Vec<f64>>> = RefCell::default();
 +    static FRAME: RefCell<BTreeMap<&'static str, f64>> = RefCell::default();
 +    static WINDOW: RefCell<Window> = RefCell::default();
++    /// The phase most recently marked, so code can tell which part of the
++    /// frame it runs in.
++    static PHASE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
 +}
 +/// Running totals for the periodic "PERF" line printed during play.
 +#[derive(Default)]
@@ -428,14 +623,33 @@ index 6e7f012..a25dbc4 100644
 +        ("gpu_wait_world", "gpu"),
 +        ("n_draw_calls", "draws"),
 +        ("n_transparent_draws", "tdraws"),
++        ("n_transparent_triangles", "ttris"),
 +        ("n_triangles", "tris"),
 +        ("n_lights", "lights"),
 +        ("n_pickups_drawn", "pickups"),
 +        ("n_pickups_culled", "pickups_culled"),
++        ("n_portal_views", "portals"),
++        ("n_portal_kpixels", "portal_kpx"),
 +    ] {
 +        if let Some(m) = mean(label) {
 +            let _ = write!(line, " {name}={m:.1}");
 +        }
++    }
++    // Transparent triangles queued per frame, by the part of the frame that
++    // queued them.
++    let sources = [
++        ("n_tq_world", "world"),
++        ("n_tq_actors", "actors"),
++        ("n_tq_level_art", "art"),
++        ("n_tq_pickups", "pickups"),
++        ("n_tq_effects", "fx"),
++        ("n_tq_other", "other"),
++    ]
++    .iter()
++    .filter_map(|&(label, name)| mean(label).filter(|m| *m >= 0.5).map(|m| format!("{name}:{m:.0}")))
++    .collect::<Vec<_>>();
++    if !sources.is_empty() {
++        let _ = write!(line, " tq={}", sources.join(","));
 +    }
 +    let shown = [
 +        "frame_interval",
@@ -498,13 +712,19 @@ index 6e7f012..a25dbc4 100644
 +            let now = Instant::now();
 +            add(label, (now - last).as_secs_f64() * 1000.);
 +            self.last = Some(now);
++            PHASE.with(|p| p.set(label));
 +        }
 +    }
++}
++/// The label of the phase marked last this frame ("" before the first mark
++/// or while profiling is off).
++pub fn last_phase() -> &'static str {
++    PHASE.with(std::cell::Cell::get)
 +}
  pub struct Span {
      label: &'static str,
      start: Option<Instant>,
-@@ -36,14 +279,7 @@ pub fn record_interval(start: Option<Instant>) {
+@@ -36,14 +307,7 @@ pub fn record_interval(start: Option<Instant>) {
  impl Drop for Span {
      fn drop(&mut self) {
          if let Some(start) = self.start {
@@ -520,7 +740,7 @@ index 6e7f012..a25dbc4 100644
          }
      }
  }
-@@ -124,8 +360,22 @@ fn distribution(v: &[f64]) -> serde_json::Value {
+@@ -124,8 +388,22 @@ fn distribution(v: &[f64]) -> serde_json::Value {
      let tail = &samples[n - n.div_ceil(100)..];
      let worst_one_percent =
          (!tail.is_empty()).then(|| tail.iter().sum::<f64>() / tail.len() as f64);
@@ -544,7 +764,7 @@ index 6e7f012..a25dbc4 100644
  }
  
  pub fn report(map: &str) -> anyhow::Result<()> {
-@@ -135,7 +385,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
+@@ -135,7 +413,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
      let mut report = SAMPLES.with(|s| {
          s.borrow()
              .iter()
@@ -553,7 +773,7 @@ index 6e7f012..a25dbc4 100644
              .collect::<BTreeMap<_, _>>()
      });
      LOAD.with(|s| {
-@@ -174,6 +424,31 @@ mod tests {
+@@ -174,6 +452,46 @@ mod tests {
          assert_eq!(load.stages["read"].exclusive, ms(5));
      }
  
@@ -571,6 +791,21 @@ index 6e7f012..a25dbc4 100644
 +        assert_eq!(
 +            line,
 +            "PERF t=12s fps=20.0 frame=50.0 worst=80 cpu=30.0 draws=90.0 | p09a_scene=12.0 art_pool=4.0"
++        );
++    }
++    #[test]
++    fn perf_line_splits_transparent_triangles_by_source() {
++        let values = BTreeMap::from([
++            ("n_transparent_triangles", (500., 80., 10)),
++            ("n_portal_views", (10., 1., 10)),
++            ("n_tq_world", (2., 1., 10)),
++            ("n_tq_effects", (480., 60., 10)),
++            ("n_tq_other", (1., 1., 10)),
++        ]);
++        let line = perf_line(&values, 10, 0.5, 12.);
++        assert_eq!(
++            line,
++            "PERF t=12s fps=20.0 ttris=50.0 portals=1.0 tq=fx:48 |"
 +        );
 +    }
 +    #[test]
@@ -957,7 +1192,7 @@ index cd3a6b6..a3d11e9 100644
              invert_mouse: false,
              camera_distance: 132.,
 diff --git a/src/render.rs b/src/render.rs
-index 2b5445b..1b17dcb 100644
+index 2b5445b..a481792 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -28,6 +28,30 @@ pub use water_check::check as check_water;
@@ -1064,7 +1299,7 @@ index 2b5445b..1b17dcb 100644
 +/// The current view's clip bounds as six planes (last row plus or minus
 +/// another): a point p is within them all exactly when -w <= x, y, z <= w.
 +fn view_planes() -> Option<[Vec4; 6]> {
-+    let m = crate::render_fx::projection()?;
++    let m = crate::render_fx::cull_projection()?;
 +    let (x, y, z, w) = (m.row(0), m.row(1), m.row(2), m.row(3));
 +    Some([w + x, w - x, w + y, w - y, w + z, w - z])
 +}
@@ -1377,8 +1612,152 @@ index 2b5445b..1b17dcb 100644
      scene.bind_atlas();
      for m in &scene.materials {
          m.set_uniform("SkyFade", 0_f32);
+diff --git a/src/render/camera_portal.rs b/src/render/camera_portal.rs
+index cf45ab0..52558f0 100644
+--- a/src/render/camera_portal.rs
++++ b/src/render/camera_portal.rs
+@@ -394,6 +394,8 @@ impl Scene {
+             if !portal.visible(camera, origin, rotation) {
+                 continue;
+             }
++            let _portal_part = crate::frame_profile::part("portal_view");
++            crate::frame_profile::count("n_portal_views", 1);
+             let aspect = camera.aspect.unwrap_or(screen_width() / screen_height());
+             let width = screen_width().min(1024.) as u32;
+             let height = (width as f32 / aspect).round().max(1.) as u32;
+@@ -433,6 +435,21 @@ impl Scene {
+             crate::lighting::select(Vec::new(), eye, &self.world);
+             crate::render_fx::begin(eye, direction, time, &atmosphere, fullbright);
+             crate::render_fx::set_projection(view.matrix);
++            // The main view samples this image only where the aperture is on
++            // screen: drawing just that rectangle (plus a filtering margin)
++            // gives the same picture for less work.
++            let region = sampled_region(
++                camera.matrix(),
++                portal.local.iter().map(|p| origin + rotation * *p),
++                width,
++                height,
++            );
++            let drawn = region.map_or(width * height, |(clip, _)| (clip.2 * clip.3) as u32);
++            crate::frame_profile::count("n_portal_kpixels", drawn as usize / 1000);
++            if let Some((clip, crop)) = region {
++                unsafe { get_internal_gl() }.quad_gl.scissor(Some(clip));
++                crate::render_fx::set_cull(Some(crop * view.matrix));
++            }
+             self.bind_atlas();
+             for m in &self.bound_materials {
+                 atmosphere.apply(m, eye);
+@@ -479,6 +496,8 @@ impl Scene {
+             }
+             crate::render_fx::finish();
+             gl_use_default_material();
++            unsafe { get_internal_gl() }.quad_gl.scissor(None);
++            crate::render_fx::set_cull(None);
+             set_camera(camera);
+             portal.ready = true;
+         }
+@@ -486,6 +505,54 @@ impl Scene {
+     }
+ }
+ 
++/// The part of a portal's image that the main view can sample, as a
++/// scissor rectangle in image pixels (x and y from the top, width, height),
++/// and a matrix that narrows the portal view's clip space to that rectangle
++/// for culling. The aperture's surface reads the image at its own screen
++/// position, so only pixels under its on-screen bounds are ever read; two
++/// spare pixels cover linear filtering. None when a corner is behind the
++/// eye: then the whole image is drawn.
++fn sampled_region(
++    main: Mat4,
++    corners: impl Iterator<Item = Vec3>,
++    width: u32,
++    height: u32,
++) -> Option<((i32, i32, i32, i32), Mat4)> {
++    let (mut lo, mut hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
++    for corner in corners {
++        let clip = main * corner.extend(1.);
++        if clip.w <= 0.01 {
++            return None;
++        }
++        let ndc = vec2(clip.x, clip.y) / clip.w;
++        lo = lo.min(ndc);
++        hi = hi.max(ndc);
++    }
++    if !(lo.is_finite() && hi.is_finite()) {
++        return None;
++    }
++    let (w, h) = (width as f32, height as f32);
++    let x0 = ((lo.x + 1.) * 0.5 * w - 2.).floor().clamp(0., w);
++    let x1 = ((hi.x + 1.) * 0.5 * w + 2.).ceil().clamp(0., w);
++    let y0 = ((lo.y + 1.) * 0.5 * h - 2.).floor().clamp(0., h);
++    let y1 = ((hi.y + 1.) * 0.5 * h + 2.).ceil().clamp(0., h);
++    if x1 - x0 < 1. || y1 - y0 < 1. {
++        return None;
++    }
++    let (a, b) = (x0 / w * 2. - 1., x1 / w * 2. - 1.);
++    let (c, d) = (y0 / h * 2. - 1., y1 / h * 2. - 1.);
++    let crop = Mat4::from_cols(
++        vec4(2. / (b - a), 0., 0., 0.),
++        vec4(0., 2. / (d - c), 0., 0.),
++        vec4(0., 0., 1., 0.),
++        vec4(-(a + b) / (b - a), -(c + d) / (d - c), 0., 1.),
++    );
++    Some((
++        (x0 as i32, (h - y1) as i32, (x1 - x0) as i32, (y1 - y0) as i32),
++        crop,
++    ))
++}
++
+ const VERTEX: &str = r#"#version 100
+ attribute vec3 position;
+ uniform mat4 Model;
+@@ -684,6 +751,44 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
+ mod tests {
+     use super::*;
+     #[test]
++    fn portal_scissor_covers_the_aperture_and_crop_maps_it_to_the_full_view() {
++        let main = Mat4::perspective_rh_gl(75_f32.to_radians(), 4. / 3., 2., 30000.)
++            * Mat4::look_at_rh(Vec3::ZERO, Vec3::X, Vec3::Z);
++        // A window ahead and to the left, not centred.
++        let corners = [
++            vec3(400., 60., -20.),
++            vec3(400., 140., -20.),
++            vec3(400., 140., 50.),
++            vec3(400., 60., 50.),
++        ];
++        let ((x, y, w, h), crop) =
++            sampled_region(main, corners.iter().copied(), 640, 480).unwrap();
++        assert!(w > 0 && h > 0 && w < 640 && h < 480);
++        for c in corners {
++            let p = main * c.extend(1.);
++            let (px, py) = ((p.x / p.w + 1.) * 320., (p.y / p.w + 1.) * 240.);
++            // Inside the rectangle (y from the top) with the filtering margin.
++            assert!(px - 1. >= x as f32 && px + 1. <= (x + w) as f32);
++            let top = 480. - py;
++            assert!(top - 1. >= y as f32 && top + 1. <= (y + h) as f32);
++            // The crop keeps the corner inside the narrowed clip space.
++            let q = crop * p;
++            assert!(q.x.abs() <= q.w && q.y.abs() <= q.w);
++        }
++        // The rectangle's own corners land exactly on the narrowed edges.
++        let edge = |px: f32, py: f32| {
++            let ndc = vec4(px / 320. - 1., py / 240. - 1., 0., 1.);
++            crop * ndc
++        };
++        let low = edge(x as f32, 480. - (y + h) as f32);
++        let high = edge((x + w) as f32, 480. - y as f32);
++        assert!((low.x + 1.).abs() < 1e-4 && (low.y + 1.).abs() < 1e-4);
++        assert!((high.x - 1.).abs() < 1e-4 && (high.y - 1.).abs() < 1e-4);
++        // A corner behind the eye leaves the whole image to be drawn.
++        let behind = [vec3(-10., 0., 0.), vec3(400., 0., 0.)];
++        assert!(sampled_region(main, behind.into_iter(), 640, 480).is_none());
++    }
++    #[test]
+     fn mirror_flip_preserves_clipping_at_oblique_angles() {
+         let flip = Mat4::from_scale(vec3(-1., 1., 1.));
+         for aspect in [4. / 3., 16. / 9., 21. / 9.] {
 diff --git a/src/render_fx.rs b/src/render_fx.rs
-index 3b18b44..56ceb3a 100644
+index 3b18b44..22935e7 100644
 --- a/src/render_fx.rs
 +++ b/src/render_fx.rs
 @@ -32,6 +32,9 @@ pub struct Pass {
@@ -1391,7 +1770,36 @@ index 3b18b44..56ceb3a 100644
  }
  struct Group {
      passes: Vec<Pass>,
-@@ -135,6 +138,60 @@ fn same_style(a: &Pass, b: &Pass) -> bool {
+@@ -50,6 +53,9 @@ struct Frame {
+     dropped: usize,
+     retained: Vec<(Rc<Material>, Option<Texture2D>)>,
+     projection: Option<Mat4>,
++    /// A narrower view for rejecting geometry only, when just part of the
++    /// image can ever be seen (a portal view drawn under a scissor).
++    cull: Option<Mat4>,
+ }
+ thread_local! {
+     static FRAME: RefCell<Frame> = RefCell::default();
+@@ -78,6 +84,18 @@ pub fn projection() -> Option<Mat4> {
+ pub(crate) fn set_projection(matrix: Mat4) {
+     FRAME.with(|f| f.borrow_mut().projection = Some(matrix));
+ }
++/// Rejects geometry against `matrix` instead of the view's projection until
++/// the next `begin`; level-of-detail choices keep using the projection.
++pub(crate) fn set_cull(matrix: Option<Mat4>) {
++    FRAME.with(|f| f.borrow_mut().cull = matrix);
++}
++/// The matrix that decides whether geometry can be on screen.
++pub(crate) fn cull_projection() -> Option<Mat4> {
++    FRAME.with(|f| {
++        let f = f.borrow();
++        f.cull.or(f.projection)
++    })
++}
+ pub fn projected_error(center: Vec3, radius: f32, error: f32) -> f32 {
+     FRAME.with(|f| {
+         let f = f.borrow();
+@@ -135,6 +153,61 @@ fn same_style(a: &Pass, b: &Pass) -> bool {
          && a.appearance == b.appearance
          && a.filter_fade == b.filter_fade
  }
@@ -1399,7 +1807,8 @@ index 3b18b44..56ceb3a 100644
 +/// the current view; true when no view projection is known.
 +pub fn maybe_visible(center: Vec3, radius: f32) -> bool {
 +    FRAME.with(|f| {
-+        let Some(m) = f.borrow().projection else {
++        let f = f.borrow();
++        let Some(m) = f.cull.or(f.projection) else {
 +            return true;
 +        };
 +        let corners: [Vec4; 8] = std::array::from_fn(|i| {
@@ -1452,8 +1861,41 @@ index 3b18b44..56ceb3a 100644
  fn outside(points: [Vec4; 3]) -> bool {
      (0..3).any(|axis| points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w))
  }
-@@ -217,6 +274,17 @@ pub fn finish() -> (usize, usize) {
-             f.projection,
+@@ -195,6 +268,9 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
+         });
+         return;
+     }
++    if crate::frame_profile::enabled() {
++        crate::frame_profile::count(transparent_source(), passes[0].mesh.indices.len() / 3);
++    }
+     FRAME.with(|f| {
+         let mut f = f.borrow_mut();
+         let count = passes.iter().map(|p| p.mesh.vertices.len()).sum::<usize>();
+@@ -206,6 +282,18 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
+         f.groups.push(Group { passes });
+     });
+ }
++/// Which part of the frame is queueing transparent triangles (for the
++/// profile): the phase after the one marked last.
++fn transparent_source() -> &'static str {
++    match crate::frame_profile::last_phase() {
++        "p08_scene_prepare" => "n_tq_world",
++        "p09a_scene" => "n_tq_actors",
++        "p09b_alice_npcs" => "n_tq_level_art",
++        "p09c1_level_art" | "p09c2_impacts" => "n_tq_pickups",
++        "p09c3_power_pickups" => "n_tq_effects",
++        _ => "n_tq_other",
++    }
++}
+ pub fn finish() -> (usize, usize) {
+     let (groups, camera, direction, dropped, projection) = FRAME.with(|f| {
+         let mut f = f.borrow_mut();
+@@ -214,9 +302,20 @@ pub fn finish() -> (usize, usize) {
+             f.camera,
+             f.direction,
+             f.dropped,
+-            f.projection,
++            f.cull.or(f.projection),
          )
      });
 +    if crate::frame_profile::diag("no_transparent") {
@@ -1470,7 +1912,7 @@ index 3b18b44..56ceb3a 100644
      // Sorting triangles rather than whole objects fixes effects on opposite sides
      // of one water surface. All layers of a triangle stay in authored order.
      let mut order = Vec::new();
-@@ -241,6 +309,11 @@ pub fn finish() -> (usize, usize) {
+@@ -241,6 +340,11 @@ pub fn finish() -> (usize, usize) {
          }
      }
      order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -1482,7 +1924,7 @@ index 3b18b44..56ceb3a 100644
      crate::render::depth_read_only(|| {
          let mut start = 0;
          while start < order.len() {
-@@ -266,6 +339,7 @@ pub fn finish() -> (usize, usize) {
+@@ -266,6 +370,7 @@ pub fn finish() -> (usize, usize) {
                      );
                  }
                  let indices = (0..vertices.len() as u16).collect();
@@ -1490,7 +1932,7 @@ index 3b18b44..56ceb3a 100644
                  draw_pass(
                      &Pass {
                          cutout_reference: p.cutout_reference,
-@@ -283,6 +357,7 @@ pub fn finish() -> (usize, usize) {
+@@ -283,6 +388,7 @@ pub fn finish() -> (usize, usize) {
                          model: p.model,
                          appearance: p.appearance,
                          filter_fade: p.filter_fade,
@@ -1498,7 +1940,7 @@ index 3b18b44..56ceb3a 100644
                      },
                      None,
                  );
-@@ -297,11 +372,13 @@ pub fn finish() -> (usize, usize) {
+@@ -297,11 +403,13 @@ pub fn finish() -> (usize, usize) {
                  indices.extend_from_slice(&passes[0].mesh.indices[t * 3..t * 3 + 3]);
              }
              for p in passes {
@@ -1512,7 +1954,7 @@ index 3b18b44..56ceb3a 100644
      unsafe {
          get_internal_gl().flush();
      }
-@@ -372,6 +449,7 @@ fn pass_at(
+@@ -372,6 +480,7 @@ fn pass_at(
          model,
          appearance,
          filter_fade: 0.,
@@ -1641,6 +2083,39 @@ index deddd25..c5b4896 100644
 +        assert!(scalable("Textures/Village/Wall.ftx") && !scalable("gfx/2d/fonts/a.tga"));
 +    }
  }
+diff --git a/src/ui.rs b/src/ui.rs
+index 7acddb0..260f787 100644
+--- a/src/ui.rs
++++ b/src/ui.rs
+@@ -13,6 +13,19 @@ pub const PAPER_TEXT: Color = Color::new(0.94, 0.89, 0.78, 1.);
+ 
+ /// Keep gameplay lettering readable above the original reference resolution,
+ /// while leaving enough horizontal space in small or narrow windows.
++/// Extra size for hint and notice boxes (LOOKING_GLASS_HINT_SCALE, 0.5 to 3).
++/// Small screens held close, like handhelds, want them larger than the
++/// scale that suits the rest of the overlay.
++fn hint_scale() -> f32 {
++    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
++    *SCALE.get_or_init(|| {
++        std::env::var("LOOKING_GLASS_HINT_SCALE")
++            .ok()
++            .and_then(|v| v.trim().parse::<f32>().ok())
++            .filter(|v| v.is_finite())
++            .map_or(1., |v| v.clamp(0.5, 3.))
++    })
++}
+ pub fn overlay_scale() -> f32 {
+     (screen_height() / 900.).max(1.).min(screen_width() / 900.).clamp(0.6, 4.)
+ }
+@@ -369,7 +382,7 @@ impl Ui {
+         );
+     }
+     pub fn toast(&self, text: &str, y: f32) {
+-        let s = overlay_scale();
++        let s = overlay_scale() * hint_scale();
+         let size = 22. * s;
+         let w = (self.font.width(text, size) + 56. * s)
+             .min(760. * s).min(screen_width() - 32. * s);
 diff --git a/src/viewer.rs b/src/viewer.rs
 index bb66d3d..30667e0 100644
 --- a/src/viewer.rs
@@ -2101,6 +2576,24 @@ index 54977a5..0b38c65 100644
          world.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
          Ok(())
      }
+diff --git a/src/village/cinema.rs b/src/village/cinema.rs
+index e190e3f..5fb8cbc 100644
+--- a/src/village/cinema.rs
++++ b/src/village/cinema.rs
+@@ -702,6 +702,13 @@ impl Cinema {
+             Beat::Fall if t < 8.5 => ("gvillage_start_p2", t - 4.),
+             Beat::Fall => ("gvillage_start_p3", 0.),
+             Beat::Rabbit => ("gvillage_start_p3", (t - 0.5).max(0.)),
++            // The original keeps the rabbit-chase camera moving while the Cat
++            // fades in, smiles and walks; it cuts to the dialogue camera only
++            // 1.6 s after the walk begins (the end of `cat_prelude`).
++            Beat::Cat if t < self.cat_prelude() => (
++                "gvillage_start_p3",
++                (self.rabbit_duration() - 0.5 + t).max(0.),
++            ),
+             Beat::Cat | Beat::IntroEnd => (
+                 "gvillage_start_p4",
+                 if s.beat == Some(Beat::Cat) {
 diff --git a/src/weapons.rs b/src/weapons.rs
 index 5283aca..dcc3036 100644
 --- a/src/weapons.rs
