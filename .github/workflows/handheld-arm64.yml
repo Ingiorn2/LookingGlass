@@ -46,7 +46,8 @@ jobs:
           git apply --directory=vendor/macroquad handheld/macroquad.patch
           printf '\n[patch.crates-io]\nminiquad = { path = "vendor/miniquad" }\nmacroquad = { path = "vendor/macroquad" }\n' >> Cargo.toml
           grep -n "realloc_on_update" vendor/miniquad/src/graphics/gl.rs
-          grep -n "MAX_PIPELINES: usize = 64" vendor/macroquad/src/quad_gl.rs
+          grep -n "MAX_PIPELINES: usize = 256" vendor/macroquad/src/quad_gl.rs
+          grep -n "shader_cache: Vec::new()" vendor/macroquad/src/quad_gl.rs
 
       - name: Install Rust
         run: |
