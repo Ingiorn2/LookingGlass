@@ -6,6 +6,8 @@ mouse_slow_scale = 30
 
 deadzone_mode = axial
 deadzone = 1000
+# Right stick top speed: deadzone_scale counts every mouse_delay ms. The
+# launcher's LOOK_CURVE expects 7 counts per 16 ms; change both together.
 deadzone_scale = 7
 deadzone_delay = 16
 

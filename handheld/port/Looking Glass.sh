@@ -23,6 +23,19 @@ GPU_BOOST=${GPU_BOOST:-1}
 # 1 = add temporary compressed swap in RAM (zram) while the game runs, if the
 # kernel supports it. It is removed again when the game exits.
 USE_ZRAM=${USE_ZRAM:-1}
+# How turning with the right stick follows its tilt. 1 = straight line, as
+# before (a slight tilt already turns quickly); 2 = half tilt turns at a
+# quarter of full speed; 3 = even finer near the centre. Full tilt keeps its
+# speed either way; the game's own sensitivity setting still scales it all.
+LOOK_CURVE=${LOOK_CURVE:-2}
+# 1 = clicking the left stick switches running on and off; 0 = hold it to run
+# (or to walk, if "Always run" is on in the game's options).
+RUN_TOGGLE=${RUN_TOGGLE:-1}
+# Music in the main menu before a game starts. auto = the track the original
+# menu file names, otherwise the first level's music (log.txt says which);
+# 0 = silence; or a .mp3 / .mus path inside the game data, for example
+# sound/music/gvillage.mus.
+MENU_MUSIC=${MENU_MUSIC:-auto}
 # 1 = during normal play, write a "PERF" line to log.txt every 2 seconds:
 # frames per second and where the frame time went (README explains the
 # fields). Costs very little speed. 0 = off.
@@ -77,7 +90,7 @@ LOGFILE="$GAMEDIR/log.txt"
 [ "$BENCHMARK" = "1" ] && LOGFILE="$GAMEDIR/log-bench.txt"
 > "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -173,9 +186,14 @@ start_gptokeyb
 # LOOKING_GLASS_LINUX_PAD=0: the game's own gamepad reader stays off, because
 # gptokeyb already turns the pad into keyboard and mouse (otherwise every
 # stick and button would act twice).
+# LOOKING_GLASS_STICK_LOOK: full tilt of the right stick reaches the game as
+# about 437 mouse counts a second (7 counts every 16 ms: deadzone_scale and
+# mouse_delay in lookingglass.gptk); change both together.
 game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXTURE_MAX"
   LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" MINIQUAD_BUFFER_REALLOC="$BUFFER_REALLOC"
-  LOOKING_GLASS_LINUX_PAD=0)
+  LOOKING_GLASS_LINUX_PAD=0 LOOKING_GLASS_RUN_TOGGLE="$RUN_TOGGLE"
+  LOOKING_GLASS_MENU_MUSIC="$MENU_MUSIC")
+[ "$LOOK_CURVE" != "1" ] && game_env+=(LOOKING_GLASS_STICK_LOOK="437.5,$LOOK_CURVE")
 game_args=(--data "$DATADIR")
 
 # headless + crusty_x11egl = an X11 window with OpenGL ES through EGL.

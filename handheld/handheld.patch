@@ -13,10 +13,125 @@ index 19aec99..828d816 100644
  # Already present through ZIP; use the same pinned codec for bounded co-op state.
  flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 diff --git a/src/audio.rs b/src/audio.rs
-index 6f81a0b..2611020 100644
+index 6f81a0b..e76c5b8 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
-@@ -1102,7 +1102,26 @@ impl Audio {
+@@ -376,6 +376,86 @@ fn add_map_speaker(speakers: &mut Vec<Speaker>, speaker: Speaker, relocated: boo
+         speakers.push(speaker);
+     }
+ }
++/// The track for the front-end menu and where it came from (for the log).
++fn front_track(assets: &mut Assets) -> Result<Option<(String, &'static str)>> {
++    let choice = std::env::var("LOOKING_GLASS_MENU_MUSIC").unwrap_or_else(|_| "auto".into());
++    let choice = choice.trim();
++    if matches!(choice, "0" | "off" | "none") {
++        return Ok(None);
++    }
++    if choice != "auto" {
++        return Ok(music_file(assets, choice)?.map(|p| (p, "chosen in the launcher")));
++    }
++    if assets.contains("ui/main.urc") {
++        let data = assets.read("ui/main.urc")?;
++        let (text, _, _) = encoding_rs::WINDOWS_1252.decode(&data);
++        for name in menu_file_tracks(&text) {
++            if let Some(path) = music_file(assets, &name)? {
++                return Ok(Some((path, "named in ui/main.urc")));
++            }
++        }
++    }
++    let mut soundtracks = assets
++        .names()
++        .filter(|n| n.starts_with("sound/music/") && n.ends_with(".mus"))
++        .map(str::to_owned)
++        .collect::<Vec<_>>();
++    soundtracks.sort();
++    println!(
++        "Menu music: ui/main.urc names no track; soundtrack files: {}",
++        soundtracks.join(" ")
++    );
++    Ok(music_file(assets, "sound/music/gvillage.mus")?
++        .map(|p| (p, "the first level's music; the menu file names none")))
++}
++/// Music the original menu file may start when it opens: .mp3 or .mus files,
++/// a "soundtrack <name>" command, or .wav files under sound/music/ (menu
++/// clicks and hovers live elsewhere). Lines that mention music go to the log.
++fn menu_file_tracks(text: &str) -> Vec<String> {
++    let mut found = Vec::new();
++    for line in text.lines() {
++        let lower = line.to_lowercase();
++        let words = lower
++            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '"'))
++            .filter(|w| !w.is_empty())
++            .collect::<Vec<_>>();
++        let mut hit = false;
++        for (i, w) in words.iter().enumerate() {
++            let w = w.replace('\\', "/");
++            if w.ends_with(".mp3")
++                || w.ends_with(".mus")
++                || (w.ends_with(".wav") && w.contains("music/"))
++            {
++                found.push(w);
++                hit = true;
++            } else if w == "soundtrack" || w == "music" {
++                if let Some(next) = words.get(i + 1) {
++                    found.push(format!("sound/music/{next}.mus"));
++                }
++                hit = true;
++            }
++        }
++        if hit {
++            println!("Menu music: ui/main.urc line: {}", line.trim());
++        }
++    }
++    found
++}
++/// A playable track for a name: an .mp3/.wav in the data (also tried under
++/// sound/), or the "normal" (else first) cue of a .mus soundtrack.
++fn music_file(assets: &mut Assets, name: &str) -> Result<Option<String>> {
++    let name = name.trim().trim_start_matches('/').replace('\\', "/").to_lowercase();
++    let candidates = [name.clone(), format!("sound/{name}")];
++    let Some(path) = candidates.into_iter().find(|c| assets.contains(c)) else {
++        return Ok(None);
++    };
++    if !path.ends_with(".mus") {
++        return Ok(Some(path));
++    }
++    let mut cues = music_cues(std::str::from_utf8(&assets.read(&path)?)?)?;
++    let cue = cues.remove("normal").or_else(|| cues.into_values().next());
++    Ok(cue.map(|c| c.path).filter(|p| assets.contains(p)))
++}
+ fn level_spec(assets: &mut Assets, name: &str, map: &Bsp) -> Result<LevelAudio> {
+     let mut level = LevelAudio::default();
+     // tower3 explicitly reuses hedge1 in the authored map soundtrack command.
+@@ -634,6 +714,9 @@ pub struct Audio {
+     playback: Option<Playback>,
+     voice: Option<Sink>,
+     music: Option<(Sink, Music)>,
++    /// Music of the front-end main menu, before any game exists. It keeps
++    /// playing while the menu pauses everything else.
++    front: Option<Sink>,
+     emitters: Vec<Emitter>,
+     effects: Vec<Effect>,
+     pending: Vec<Request>,
+@@ -688,6 +771,7 @@ impl Audio {
+             playback,
+             voice: None,
+             music: None,
++            front: None,
+             emitters: Vec::new(),
+             effects: Vec::new(),
+             pending: Vec::new(),
+@@ -870,6 +954,9 @@ impl Audio {
+         self.fade_elapsed += dt;
+         self.reaction_gate.tick(dt);
+         let master = if self.settings.muted { 0. } else { 1. };
++        if let Some(sink) = &self.front {
++            sink.set_volume(master * self.settings.music);
++        }
+         if let Some((sink, music)) = &self.music {
+             set_paused(sink, paused);
+             let fade = if music.fade > 0. {
+@@ -1102,7 +1189,26 @@ impl Audio {
              if !self.world_clips.contains_key(&request.path)
                  && !self.missing.contains(&request.path)
              {
@@ -44,6 +159,53 @@ index 6f81a0b..2611020 100644
                      Ok(clip) => {
                          if self.cache_samples + clip.samples.len() > 32_000_000 {
                              self.resolved += u64::from(self.play_clip(clip, &request));
+@@ -1353,6 +1459,46 @@ impl Audio {
+         self.music = Some((sink, cue));
+         Ok(())
+     }
++    /// Starts (`on`) or stops the front-end main menu's music. The track is
++    /// LOOKING_GLASS_MENU_MUSIC: "auto" (default) takes the one the original
++    /// ui/main.urc names, else the first level's music; "0" means none; any
++    /// other value is a .mp3 or .mus path inside the game data.
++    pub fn front_music(&mut self, assets: &mut Assets, on: bool) {
++        if !on {
++            if let Some(sink) = self.front.take() {
++                sink.stop();
++            }
++            return;
++        }
++        if self.front.is_some() || self.playback.is_none() {
++            return;
++        }
++        let track = match front_track(assets) {
++            Ok(Some(track)) => track,
++            Ok(None) => {
++                println!("Menu music: off");
++                return;
++            }
++            Err(e) => {
++                eprintln!("Menu music unavailable: {e:#}");
++                return;
++            }
++        };
++        let started = (|| -> Result<Sink> {
++            let bytes = assets.read(&track.0)?;
++            let sink = self.playback.as_ref().unwrap().sink();
++            sink.set_volume(if self.settings.muted { 0. } else { self.settings.music });
++            sink.append(Decoder::new_looped(Cursor::new(bytes))?);
++            Ok(sink)
++        })();
++        match started {
++            Ok(sink) => {
++                println!("Menu music: {} ({})", track.0, track.1);
++                self.front = Some(sink);
++            }
++            Err(e) => eprintln!("Menu music {} unavailable: {e:#}", track.0),
++        }
++    }
+     pub fn stop_voice(&mut self) {
+         if let Some(sink) = self.voice.take() {
+             sink.stop();
 diff --git a/src/environment.rs b/src/environment.rs
 index d6d6252..1e4fee5 100644
 --- a/src/environment.rs
@@ -424,7 +586,7 @@ index 6e7f012..a25dbc4 100644
      fn pacing_uses_complete_slowest_tail_after_warmup() {
          let mut times = vec![999.; 30];
 diff --git a/src/input.rs b/src/input.rs
-index bf852fb..7b7c43b 100644
+index bf852fb..99e9b6a 100644
 --- a/src/input.rs
 +++ b/src/input.rs
 @@ -216,6 +216,15 @@ fn read_pad(index: u32) -> Option<RawPad> {
@@ -443,6 +605,34 @@ index bf852fb..7b7c43b 100644
          linux_pad::read(index)
      }
      #[cfg(not(any(windows, target_os = "linux")))]
+@@ -224,6 +233,27 @@ fn read_pad(index: u32) -> Option<RawPad> {
+         None
+     }
+ }
++/// The run key as the game uses it. With LOOKING_GLASS_RUN_TOGGLE=1 (set by
++/// the handheld launcher) each press flips it between held and released, so a
++/// stick click starts or stops running instead of having to stay pressed.
++/// Several reads in one frame see the same press once.
++pub fn run_key(held: bool) -> bool {
++    static TOGGLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*TOGGLE.get_or_init(|| {
++        std::env::var("LOOKING_GLASS_RUN_TOGGLE").is_ok_and(|v| v.trim() == "1")
++    }) {
++        return held;
++    }
++    thread_local! {
++        static STATE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
++    }
++    STATE.with(|state| {
++        let (on, was_held) = state.get();
++        let on = on != (held && !was_held);
++        state.set((on, held));
++        on
++    })
++}
+ fn stick(x: i16, y: i16, deadzone: f32) -> Vec2 {
+     let v = vec2(x as f32 / 32767., y as f32 / 32767.);
+     let length = v.length();
 diff --git a/src/interaction.rs b/src/interaction.rs
 index 7bf39ee..49662f6 100644
 --- a/src/interaction.rs
@@ -589,6 +779,106 @@ index 019160b..456c507 100644
      });
  }
  pub fn load_art(assets: &mut Assets) -> Result<()> {
+diff --git a/src/look.rs b/src/look.rs
+index b780bd4..9be8229 100644
+--- a/src/look.rs
++++ b/src/look.rs
+@@ -9,6 +9,45 @@ pub struct MouseLook {
+     previous: Option<Vec2>,
+     pub sensitivity: f32,
+     pub inverted: bool,
++    stick: StickSpeed,
++}
++/// Handheld launchers (PortMaster's gptokeyb) turn the right stick into mouse
++/// motion: whole counts every 16 ms, in proportion to tilt, so slight tilts
++/// already turn fast. LOOKING_GLASS_STICK_LOOK="<counts per second at full
++/// tilt>,<power>" makes turning follow tilt to that power instead (2: half
++/// tilt turns at a quarter of full speed); full tilt keeps its speed.
++fn stick_curve() -> Option<(f32, f32)> {
++    static CURVE: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
++    *CURVE.get_or_init(|| {
++        let value = std::env::var("LOOKING_GLASS_STICK_LOOK").ok()?;
++        let (full, power) = value.split_once(',')?;
++        let full = full.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.)?;
++        let power = power.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 1.)?;
++        println!("Stick look curve: power {power}, full tilt {full} counts/s");
++        Some((full, power))
++    })
++}
++/// Smoothed speed of the incoming motion, which tells how far the stick is
++/// tilted; the count of 16 ms steps per frame varies, so one frame alone is
++/// too noisy. `peak` adapts full tilt upward (at most threefold) if motion
++/// arrives faster than configured, e.g. through pointer acceleration. Frames
++/// over a quarter second (loading) are skipped: their motion piles up and
++/// would read as a very fast stick.
++#[derive(Default)]
++struct StickSpeed {
++    rate: f32,
++    peak: f32,
++}
++impl StickSpeed {
++    fn gain(&mut self, delta: Vec2, dt: f32, full: f32, power: f32) -> f32 {
++        if dt > 0.001 && dt <= 0.25 {
++            let blend = 1. - (-dt / 0.1).exp();
++            self.rate += (delta.length() / dt - self.rate) * blend;
++            self.peak = self.peak.max(self.rate.min(full * 3.));
++        }
++        let tilt = (self.rate / full.max(self.peak)).clamp(0., 1.);
++        tilt.powf(power - 1.)
++    }
+ }
+ impl MouseLook {
+     pub fn update(&mut self, capture: bool, yaw: &mut f32, pitch: &mut f32) {
+@@ -22,7 +61,10 @@ impl MouseLook {
+         // conversion so sensitivity stays independent of window size and display scale.
+         let (x, y) = mouse_position();
+         let position = vec2(x, y) * miniquad::window::dpi_scale();
+-        let delta = sample_motion(&mut self.previous, position, capture);
++        let mut delta = sample_motion(&mut self.previous, position, capture);
++        if let Some((full, power)) = stick_curve() {
++            delta *= self.stick.gain(delta, get_frame_time(), full, power);
++        }
+         let sensitivity = if self.sensitivity > 0. {
+             self.sensitivity
+         } else {
+@@ -87,6 +129,37 @@ pub fn window_focused() -> bool {
+ mod tests {
+     use super::*;
+     #[test]
++    fn stick_curve_slows_small_tilts_and_keeps_full_speed() {
++        // 60 fps frames; full tilt is 420 counts per second here.
++        let settle = |counts_per_frame: f32| {
++            let mut s = StickSpeed::default();
++            let mut gain = 0.;
++            for _ in 0..120 {
++                gain = s.gain(vec2(counts_per_frame, 0.), 1. / 60., 420., 2.);
++            }
++            gain
++        };
++        assert!((settle(7.) - 1.).abs() < 0.01);
++        assert!((settle(3.5) - 0.5).abs() < 0.01);
++        assert!(settle(1.) < 0.15);
++        // Faster motion than configured raises full tilt instead of clamping.
++        let mut s = StickSpeed::default();
++        for _ in 0..120 {
++            s.gain(vec2(14., 0.), 1. / 60., 420., 2.);
++        }
++        let mut gain = 0.;
++        for _ in 0..120 {
++            gain = s.gain(vec2(7., 0.), 1. / 60., 420., 2.);
++        }
++        assert!((gain - 0.5).abs() < 0.01);
++        // A loading hitch piles motion into one long frame; it is ignored.
++        let mut s = StickSpeed::default();
++        s.gain(vec2(500., 0.), 3., 420., 2.);
++        assert_eq!(s.peak, 0.);
++        // Still stick: no motion, nothing to scale.
++        assert_eq!(StickSpeed::default().gain(Vec2::ZERO, 1. / 60., 420., 2.), 0.);
++    }
++    #[test]
+     fn release_and_recapture_ignore_absolute_cursor_jumps() {
+         let mut previous = None;
+         assert_eq!(
 diff --git a/src/powerups.rs b/src/powerups.rs
 index ae2549f..9e10721 100644
 --- a/src/powerups.rs
@@ -667,7 +957,7 @@ index cd3a6b6..a3d11e9 100644
              invert_mouse: false,
              camera_distance: 132.,
 diff --git a/src/render.rs b/src/render.rs
-index 2b5445b..9dd87b0 100644
+index 2b5445b..1b17dcb 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -28,6 +28,30 @@ pub use water_check::check as check_water;
@@ -745,7 +1035,64 @@ index 2b5445b..9dd87b0 100644
  struct Layer {
      spec: Stage,
      textures: Vec<Texture2D>,
-@@ -226,6 +287,18 @@ fn upload(image: texture::RgbaImage) -> Texture2D {
+@@ -163,22 +224,40 @@ fn transform_bounds(
+     }
+     (lo, hi)
+ }
+-fn outside_bounds(min: Vec3, max: Vec3) -> bool {
+-    let Some(m) = crate::render_fx::projection() else {
+-        return false;
+-    };
+-    let points = [
+-        vec3(min.x, min.y, min.z),
+-        vec3(min.x, min.y, max.z),
+-        vec3(min.x, max.y, min.z),
+-        vec3(min.x, max.y, max.z),
+-        vec3(max.x, min.y, min.z),
+-        vec3(max.x, min.y, max.z),
+-        vec3(max.x, max.y, min.z),
+-        vec3(max.x, max.y, max.z),
+-    ]
+-    .map(|p| m * p.extend(1.));
+-    (0..3).any(|a| points.iter().all(|p| p[a] < -p.w) || points.iter().all(|p| p[a] > p.w))
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Side {
++    Outside,
++    Inside,
++    Partly,
++}
++/// The current view's clip bounds as six planes (last row plus or minus
++/// another): a point p is within them all exactly when -w <= x, y, z <= w.
++fn view_planes() -> Option<[Vec4; 6]> {
++    let m = crate::render_fx::projection()?;
++    let (x, y, z, w) = (m.row(0), m.row(1), m.row(2), m.row(3));
++    Some([w + x, w - x, w + y, w - y, w + z, w - z])
++}
++/// Where a box lies against the view. Outside means every corner is beyond one
++/// clip plane (the former test, which projected all eight corners); the corner
++/// farthest along each plane decides that, and the nearest one whether the box
++/// is wholly inside.
++fn box_side(planes: &[Vec4; 6], min: Vec3, max: Vec3) -> Side {
++    let mut side = Side::Inside;
++    for n in planes {
++        let pick = |toward: bool| {
++            let corner = |a: f32, lo: f32, hi: f32| if (a >= 0.) == toward { hi } else { lo };
++            vec3(corner(n.x, min.x, max.x), corner(n.y, min.y, max.y), corner(n.z, min.z, max.z))
++        };
++        let far = pick(true);
++        if n.x * far.x + n.y * far.y + n.z * far.z + n.w < 0. {
++            return Side::Outside;
++        }
++        let near = pick(false);
++        if n.x * near.x + n.y * near.y + n.z * near.z + n.w < 0. {
++            side = Side::Partly;
++        }
++    }
++    side
+ }
+ fn selected_mesh(mesh: &Mesh, compact: bool) -> Mesh {
+     if !compact {
+@@ -226,6 +305,18 @@ fn upload(image: texture::RgbaImage) -> Texture2D {
      }
      t
  }
@@ -764,7 +1111,7 @@ index 2b5445b..9dd87b0 100644
  pub(crate) fn blend_index(b: Blend) -> usize {
      match b {
          Blend::Opaque => 0,
-@@ -298,12 +371,64 @@ thread_local! {
+@@ -298,12 +389,64 @@ thread_local! {
      static WORLD_MATERIALS: RefCell<BTreeMap<usize, Weak<Material>>> = RefCell::default();
  }
  pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
@@ -831,7 +1178,7 @@ index 2b5445b..9dd87b0 100644
          let mut uniforms = vec![
              UniformDesc::new("AtlasGrid", UniformType::Float2),
              UniformDesc::new("Fullbright", UniformType::Float1),
-@@ -341,7 +466,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+@@ -341,7 +484,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
              )
              .map_err(|e| anyhow::anyhow!("World shader: {e:?}"))?,
          );
@@ -840,7 +1187,7 @@ index 2b5445b..9dd87b0 100644
          Ok(material)
      })
  }
-@@ -507,6 +632,9 @@ fn draw_batch(
+@@ -507,22 +650,38 @@ fn draw_batch(
      context: &mut DrawContext<'_>,
  ) {
      context.stats.batches += 1;
@@ -850,7 +1197,39 @@ index 2b5445b..9dd87b0 100644
      let (min, max) = transform_bounds(batch.bounds.0, batch.bounds.1, transform, offset);
      let can_cull = (context.enabled || context.required_pvs)
          && !batch.deforms.iter().any(crate::materials::Deform::moves_vertices)
-@@ -561,6 +689,8 @@ fn draw_batch(
+         && batch.motion.is_none();
+-    if can_cull && context.enabled && outside_bounds(min, max) {
++    let planes = if context.enabled { view_planes() } else { None };
++    let side = planes.as_ref().map_or(Side::Partly, |p| box_side(p, min, max));
++    if can_cull && context.enabled && side == Side::Outside {
+         context.stats.culled += 1;
+         return;
+     }
+     batch.mesh.indices.clear();
+     if can_cull && !batch.parts.is_empty() {
++        // A batch wholly in view has every part in view: only the
++        // visibility table can still drop parts.
++        let plain = transform.is_none() && offset == Vec3::ZERO;
+         for p in &batch.parts {
+             if context.faces.as_ref().is_some_and(|v| !v[p.face]) {
+                 continue;
+             }
+-            let (lo, hi) = transform_bounds(p.min, p.max, transform, offset);
+-            if !context.enabled || !outside_bounds(lo, hi) {
++            let visible = side == Side::Inside
++                || planes.as_ref().map_or(true, |planes| {
++                    let (lo, hi) = if plain {
++                        (p.min, p.max)
++                    } else {
++                        transform_bounds(p.min, p.max, transform, offset)
++                    };
++                    box_side(planes, lo, hi) != Side::Outside
++                });
++            if !context.enabled || visible {
+                 batch
+                     .mesh
+                     .indices
+@@ -561,6 +720,8 @@ fn draw_batch(
          }
      }
      context.stats.triangles += batch.mesh.indices.len() / 3 * batch.layers.len();
@@ -859,7 +1238,7 @@ index 2b5445b..9dd87b0 100644
      for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
          // Billboards use source UV corners to build geometry. Animated layer
          // UVs from the previous frame must not move or rotate those corners.
-@@ -637,9 +767,14 @@ fn draw_batch(
+@@ -637,9 +798,14 @@ fn draw_batch(
          triangles.sort_by(|a, b| distance(b).total_cmp(&distance(a)));
          batch.mesh.indices = triangles.into_iter().flatten().collect();
      }
@@ -875,7 +1254,7 @@ index 2b5445b..9dd87b0 100644
          for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
              let mut n = batch.normals[j];
              for deform in &batch.deforms {
-@@ -667,6 +802,8 @@ fn draw_batch(
+@@ -667,6 +833,8 @@ fn draw_batch(
                  )) as u8;
          }
          batch.mesh.texture = Some(layer.textures[layer.spec.frame(time)].clone());
@@ -884,7 +1263,7 @@ index 2b5445b..9dd87b0 100644
          if crate::render_fx::active() && batch.transparent() && !backdrop && !batch.sky {
              if let Ok(mut pass) = crate::render_fx::pass(
                  selected_mesh(
-@@ -792,6 +929,7 @@ impl Scene {
+@@ -792,6 +960,7 @@ impl Scene {
                  clear_background(Color::from_hex(0x303038));
                  set_camera(&camera);
                  crate::render_fx::begin_view(&camera, 0., &Atmosphere::default(), true);
@@ -892,7 +1271,7 @@ index 2b5445b..9dd87b0 100644
                  for m in &self.bound_materials {
                      Atmosphere::default().apply(m, camera.position);
                      m.set_uniform("Fullbright", 1_f32);
-@@ -1001,6 +1139,7 @@ impl Scene {
+@@ -1001,6 +1170,7 @@ impl Scene {
              visibility: &self.map.visibility,
              stats: DrawStats::default(),
          };
@@ -900,7 +1279,7 @@ index 2b5445b..9dd87b0 100644
          for m in &self.bound_materials {
              self.atmosphere.apply(m, camera);
              m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
-@@ -1175,8 +1314,9 @@ impl Scene {
+@@ -1175,8 +1345,9 @@ impl Scene {
                      .copied()
                      .filter(|_| !separate)
                      .filter(|&i| {
@@ -912,7 +1291,7 @@ index 2b5445b..9dd87b0 100644
                      });
                  let bi = if let Some(i) = existing {
                      i
-@@ -1474,6 +1614,43 @@ impl Scene {
+@@ -1474,6 +1645,43 @@ impl Scene {
                  },
              );
          }
@@ -956,7 +1335,7 @@ index 2b5445b..9dd87b0 100644
          let mut bound_materials = Vec::new();
          for material in &materials {
              if !bound_materials.iter().any(|m| Rc::ptr_eq(m, material)) {
-@@ -1481,6 +1658,15 @@ impl Scene {
+@@ -1481,6 +1689,15 @@ impl Scene {
              }
          }
          println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
@@ -972,7 +1351,7 @@ index 2b5445b..9dd87b0 100644
          Ok(Self {
              camera_portals,
              rope_shapes,
-@@ -1586,6 +1772,7 @@ impl Scene {
+@@ -1586,6 +1803,7 @@ impl Scene {
                  .inverse();
                  let sky_transform = (0, origin - r * origin, r);
                  let plain = Atmosphere::default();
@@ -980,7 +1359,7 @@ index 2b5445b..9dd87b0 100644
                  for m in &self.bound_materials {
                      plain.apply(m, camera);
                      m.set_uniform("Fullbright", 1_f32);
-@@ -1665,6 +1852,7 @@ impl Scene {
+@@ -1665,6 +1883,7 @@ impl Scene {
                  }
              }
          }
@@ -988,7 +1367,7 @@ index 2b5445b..9dd87b0 100644
          for m in &self.bound_materials {
              self.atmosphere.apply(m, camera);
              m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
-@@ -1761,6 +1949,9 @@ pub fn clear_view_depth() {
+@@ -1761,6 +1980,9 @@ pub fn clear_view_depth() {
  /// Use the actual world layer shader, not a substitute, for cutout/sky/fog regressions.
  pub async fn check_layers(scene: &Scene) -> Result<()> {
      use anyhow::ensure;
@@ -1263,7 +1642,7 @@ index deddd25..c5b4896 100644
 +    }
  }
 diff --git a/src/viewer.rs b/src/viewer.rs
-index bb66d3d..195d64c 100644
+index bb66d3d..30667e0 100644
 --- a/src/viewer.rs
 +++ b/src/viewer.rs
 @@ -14,7 +14,9 @@ use anyhow::{Context, Result};
@@ -1401,6 +1780,15 @@ index bb66d3d..195d64c 100644
                  if events.damage > 0. {
                      stats.damage(events.damage);
                      hud.announce("Hazard / Sanity lost");
+@@ -1951,7 +1982,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                     swim: movement.clamp_length_max(1.),
+                     rise: f32::from(held(KeyCode::Space)) - f32::from(held(KeyCode::LeftControl)),
+                     jump: !overlay_before && pressed(KeyCode::Space),
+-                    run: preferences.run(held(KeyCode::LeftShift)),
++                    run: preferences.run(crate::input::run_key(held(KeyCode::LeftShift))),
+                 };
+                 interactions.filter_level_controls(&mut control);
+                 let controlled = interactions
 @@ -1980,6 +2011,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                          player.velocity = Vec3::Z * player.velocity.z;
                      }
@@ -1409,6 +1797,15 @@ index bb66d3d..195d64c 100644
                      clock.advance(elapsed as f64, &scene.world, &mut player, control);
                  }
                  pos = player.eye();
+@@ -1988,7 +2020,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                     player.grounded
+                         && before_grounded
+                         && player.immersion.level == 0
+-                        && !preferences.run(held(KeyCode::LeftShift)),
++                        && !preferences.run(crate::input::run_key(held(KeyCode::LeftShift))),
+                     player.jumps > before_jumps,
+                     player.landings > before_landings && before_fall < -90.,
+                 );
 @@ -2096,6 +2128,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          } else {
              clock.pause();
@@ -1441,6 +1838,15 @@ index bb66d3d..195d64c 100644
          let mut targets = if story.busy() {
              Vec::new()
          } else {
+@@ -2578,7 +2614,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                 0.
+             },
+             &player,
+-            preferences.run(held(KeyCode::LeftShift)),
++            preferences.run(crate::input::run_key(held(KeyCode::LeftShift))),
+             character::WeaponInput {
+                 dice: stats.copies(6),
+                 first_person: !third_person && !flying,
 @@ -2743,6 +2779,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if let Some((time, finished)) = rage_scene {
              alice.rage_scene(time, finished, &player);
@@ -1573,6 +1979,42 @@ index bb66d3d..195d64c 100644
          if active {
              crate::frame_profile::record_interval(interval_start);
          }
+diff --git a/src/viewer/start.rs b/src/viewer/start.rs
+index 5c06d99..638d2e5 100644
+--- a/src/viewer/start.rs
++++ b/src/viewer/start.rs
+@@ -9,6 +9,8 @@ pub enum Start {
+     Quit,
+ }
+ 
++/// The front-end main menu with its music, which stops once the choice is
++/// made (a game, the opening film or quitting).
+ pub async fn choose(
+     assets: &mut Assets,
+     options: &mut Options,
+@@ -18,6 +20,22 @@ pub async fn choose(
+     audio: &mut Audio,
+     store: &Store,
+     maps: &[String],
++) -> Start {
++    audio.front_music(assets, true);
++    let start = choose_inner(assets, options, menu, preferences, input, audio, store, maps).await;
++    audio.front_music(assets, false);
++    start
++}
++#[allow(clippy::too_many_arguments)]
++async fn choose_inner(
++    assets: &mut Assets,
++    options: &mut Options,
++    menu: &mut Menu,
++    preferences: &mut crate::preferences::Preferences,
++    input: &mut crate::input::Input,
++    audio: &mut Audio,
++    store: &Store,
++    maps: &[String],
+ ) -> Start {
+     menu.frontend = true;
+     menu.open(Page::Main, preferences, audio.settings);
 diff --git a/src/village.rs b/src/village.rs
 index 54977a5..0b38c65 100644
 --- a/src/village.rs
