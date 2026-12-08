@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index c61e07a..56c1887 100644
+index 19aec99..828d816 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -24,7 +24,8 @@ serde_json = { version = "=1.0.145", features = ["float_roundtrip"] }
@@ -13,13 +13,13 @@ index c61e07a..56c1887 100644
  # Already present through ZIP; use the same pinned codec for bounded co-op state.
  flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 diff --git a/src/frame_profile.rs b/src/frame_profile.rs
-index 77b3062..25a62b1 100644
+index 6e7f012..ce0d5b0 100644
 --- a/src/frame_profile.rs
 +++ b/src/frame_profile.rs
-@@ -1,18 +1,109 @@
+@@ -1,14 +1,113 @@
  //! Optional local CPU profiling; inactive during ordinary play.
 +//!
-+//! Three kinds of measurement end up in the report:
++//! Frame measurements end up in the report in three ways:
 +//! - `span`: one sample each time the guarded code runs;
 +//! - `part`, `count` and `Phases::mark`: summed over a frame and recorded once
 +//!   per frame by `tick`, so code that runs several times a frame (or not at
@@ -27,7 +27,11 @@ index 77b3062..25a62b1 100644
 +//! - GPU traffic counters from the patched miniquad, also once per frame.
 +//!
 +//! Labels starting with `n_` are counts, everything else is milliseconds.
- use std::{cell::RefCell, collections::BTreeMap, time::Instant};
+ use std::{
+     cell::RefCell,
+     collections::BTreeMap,
+     time::{Duration, Instant},
+ };
 -thread_local! { static SAMPLES: RefCell<BTreeMap<&'static str, Vec<f64>>> = RefCell::default(); }
 -fn enabled() -> bool {
 +thread_local! {
@@ -44,8 +48,7 @@ index 77b3062..25a62b1 100644
 +pub fn gpu_sync() -> bool {
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 +    *ON.get_or_init(|| {
-+        enabled()
-+            && std::env::var("LOOKING_GLASS_GPU_SYNC").is_ok_and(|v| v.trim() != "0")
++        enabled() && std::env::var("LOOKING_GLASS_GPU_SYNC").is_ok_and(|v| v.trim() != "0")
 +    })
 +}
 +fn push(label: &'static str, value: f64) {
@@ -60,17 +63,11 @@ index 77b3062..25a62b1 100644
 +fn add(label: &'static str, value: f64) {
 +    FRAME.with(|f| *f.borrow_mut().entry(label).or_default() += value);
 +}
-+/// Records the full wall time between consecutive frames as "frame_total",
-+/// including GPU submission and presentation, which "frame_cpu" leaves out,
-+/// and closes the per-frame totals of the frame that just ended.
++/// Closes the per-frame totals of the frame that just ended; call once at the
++/// top of every frame.
 +pub fn tick() {
 +    if !enabled() {
 +        return;
-+    }
-+    thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
-+    let now = Instant::now();
-+    if let Some(previous) = LAST.with(|last| last.replace(Some(now))) {
-+        push("frame_total", (now - previous).as_secs_f64() * 1000.);
 +    }
 +    let gpu = macroquad::miniquad::frame_stats::take();
 +    macroquad::miniquad::frame_stats::enable_timing(true);
@@ -88,22 +85,18 @@ index 77b3062..25a62b1 100644
 +        }
 +    });
 +}
- pub struct Span { label: &'static str, start: Option<Instant> }
- pub fn span(label: &'static str) -> Span { Span { label, start: enabled().then(Instant::now) } }
- impl Span { pub fn cancel(&mut self) { self.start = None; } }
- impl Drop for Span {
-     fn drop(&mut self) {
-         if let Some(start) = self.start {
--            let ms = start.elapsed().as_secs_f64() * 1000.;
--            SAMPLES.with(|s| { let mut s=s.borrow_mut(); let v=s.entry(self.label).or_default(); if v.len()<10000 {v.push(ms);} });
-+            push(self.label, start.elapsed().as_secs_f64() * 1000.);
-+        }
-+    }
-+}
 +/// Like `span`, but adds to the frame's total for `label` instead of
 +/// recording a sample of its own.
-+pub struct Part { label: &'static str, start: Option<Instant> }
-+pub fn part(label: &'static str) -> Part { Part { label, start: enabled().then(Instant::now) } }
++pub struct Part {
++    label: &'static str,
++    start: Option<Instant>,
++}
++pub fn part(label: &'static str) -> Part {
++    Part {
++        label,
++        start: enabled().then(Instant::now),
++    }
++}
 +impl Drop for Part {
 +    fn drop(&mut self) {
 +        if let Some(start) = self.start {
@@ -119,39 +112,116 @@ index 77b3062..25a62b1 100644
 +}
 +/// A stopwatch that splits a frame into consecutive phases: each `mark`
 +/// charges the time since the previous mark to the named phase.
-+pub struct Phases { last: Option<Instant> }
-+pub fn phases() -> Phases { Phases { last: enabled().then(Instant::now) } }
++pub struct Phases {
++    last: Option<Instant>,
++}
++pub fn phases() -> Phases {
++    Phases {
++        last: enabled().then(Instant::now),
++    }
++}
 +impl Phases {
 +    pub fn mark(&mut self, label: &'static str) {
 +        if let Some(last) = self.last {
 +            let now = Instant::now();
 +            add(label, (now - last).as_secs_f64() * 1000.);
 +            self.last = Some(now);
++        }
++    }
++}
+ pub struct Span {
+     label: &'static str,
+     start: Option<Instant>,
+@@ -36,14 +135,7 @@ pub fn record_interval(start: Option<Instant>) {
+ impl Drop for Span {
+     fn drop(&mut self) {
+         if let Some(start) = self.start {
+-            let ms = start.elapsed().as_secs_f64() * 1000.;
+-            SAMPLES.with(|s| {
+-                let mut s = s.borrow_mut();
+-                let v = s.entry(self.label).or_default();
+-                if v.len() < 10000 {
+-                    v.push(ms);
+-                }
+-            });
++            push(self.label, start.elapsed().as_secs_f64() * 1000.);
          }
      }
  }
-@@ -22,7 +113,15 @@ pub fn report(map: &str) -> anyhow::Result<()> {
-         let mut samples = v.iter().skip(30).copied().collect::<Vec<_>>();
-         samples.sort_by(f64::total_cmp);
-         let n=samples.len();
--        (*name, serde_json::json!({"samples":n,"median_ms":samples.get(n/2),"p95_ms":samples.get(n*95/100)}))
-+        let mean = if n > 0 { samples.iter().sum::<f64>() / n as f64 } else { 0. };
-+        let round = |x: f64| (x * 100.).round() / 100.;
-+        let (median, p95) = (samples.get(n/2).copied().map(round), samples.get(n*95/100).copied().map(round));
-+        let entry = if name.starts_with("n_") {
-+            serde_json::json!({"samples":n,"median":median,"p95":p95,"mean":round(mean)})
-+        } else {
-+            serde_json::json!({"samples":n,"median_ms":median,"p95_ms":p95,"mean_ms":round(mean)})
-+        };
-+        (*name, entry)
-     }).collect::<BTreeMap<_,_>>());
-     let dir = std::path::PathBuf::from(std::env::var_os("LOOKING_GLASS_FRAME_PROFILE").unwrap());
-     std::fs::create_dir_all(&dir)?;
+@@ -124,8 +216,22 @@ fn distribution(v: &[f64]) -> serde_json::Value {
+     let tail = &samples[n - n.div_ceil(100)..];
+     let worst_one_percent =
+         (!tail.is_empty()).then(|| tail.iter().sum::<f64>() / tail.len() as f64);
++    let mean = (n > 0).then(|| samples.iter().sum::<f64>() / n as f64);
+     serde_json::json!({"samples":n,"median_ms":samples.get(n/2),"p95_ms":samples.get(n*95/100),
+-        "worst_ms":samples.last(), "slowest_1pct_mean_ms":worst_one_percent})
++        "mean_ms":mean, "worst_ms":samples.last(), "slowest_1pct_mean_ms":worst_one_percent})
++}
++/// A report entry; counts (`n_` labels) drop the "_ms" from their field names.
++fn entry(name: &str, v: &[f64]) -> serde_json::Value {
++    let value = distribution(v);
++    match value {
++        serde_json::Value::Object(fields) if name.starts_with("n_") => serde_json::Value::Object(
++            fields
++                .into_iter()
++                .map(|(k, v)| (k.replace("_ms", ""), v))
++                .collect(),
++        ),
++        value => value,
++    }
+ }
+ 
+ pub fn report(map: &str) -> anyhow::Result<()> {
+@@ -135,7 +241,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
+     let mut report = SAMPLES.with(|s| {
+         s.borrow()
+             .iter()
+-            .map(|(name, v)| (*name, distribution(v)))
++            .map(|(name, v)| (*name, entry(name, v)))
+             .collect::<BTreeMap<_, _>>()
+     });
+     LOAD.with(|s| {
+@@ -174,6 +280,15 @@ mod tests {
+         assert_eq!(load.stages["read"].exclusive, ms(5));
+     }
+ 
++    #[test]
++    fn counts_are_reported_without_millisecond_names() {
++        let v = vec![3.; 40];
++        assert_eq!(entry("n_draw_calls", &v)["median"], 3.);
++        assert!(entry("n_draw_calls", &v).get("median_ms").is_none());
++        assert_eq!(entry("frame_cpu", &v)["median_ms"], 3.);
++        assert_eq!(entry("frame_cpu", &v)["mean_ms"], 3.);
++    }
++
+     #[test]
+     fn pacing_uses_complete_slowest_tail_after_warmup() {
+         let mut times = vec![999.; 30];
+diff --git a/src/input.rs b/src/input.rs
+index bf852fb..7b7c43b 100644
+--- a/src/input.rs
++++ b/src/input.rs
+@@ -216,6 +216,15 @@ fn read_pad(index: u32) -> Option<RawPad> {
+     }
+     #[cfg(target_os = "linux")]
+     {
++        // Launchers that already turn the pad into keys and mouse (PortMaster's
++        // gptokeyb) set LOOKING_GLASS_LINUX_PAD=0 so the pad is not read twice.
++        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++        let on = *ON.get_or_init(|| {
++            std::env::var("LOOKING_GLASS_LINUX_PAD").map_or(true, |v| v.trim() != "0")
++        });
++        if !on {
++            return None;
++        }
+         linux_pad::read(index)
+     }
+     #[cfg(not(any(windows, target_os = "linux")))]
 diff --git a/src/interaction.rs b/src/interaction.rs
-index 151febe..3b332ee 100644
+index 7bf39ee..49662f6 100644
 --- a/src/interaction.rs
 +++ b/src/interaction.rs
-@@ -1047,9 +1047,11 @@ impl Interactions {
+@@ -1048,9 +1048,11 @@ impl Interactions {
      ) -> Result<()> {
          let _profile = crate::frame_profile::span("movers");
          if let Some(d) = &mut self.duchess {
@@ -163,7 +233,7 @@ index 151febe..3b332ee 100644
              let fixed = self
                  .doors
                  .iter()
-@@ -1059,6 +1061,7 @@ impl Interactions {
+@@ -1060,6 +1062,7 @@ impl Interactions {
              p.advance(dt, map, world, player, &fixed)?;
          }
          if let Some(p) = &mut self.pool {
@@ -171,7 +241,7 @@ index 151febe..3b332ee 100644
              let fixed = self
                  .doors
                  .iter()
-@@ -1068,6 +1071,7 @@ impl Interactions {
+@@ -1069,6 +1072,7 @@ impl Interactions {
              p.advance(dt, map, world, player, &fixed)?;
          }
          if let Some(f) = &mut self.beyond {
@@ -179,7 +249,7 @@ index 151febe..3b332ee 100644
              let fixed = self
                  .doors
                  .iter()
-@@ -1085,6 +1089,7 @@ impl Interactions {
+@@ -1086,6 +1090,7 @@ impl Interactions {
              }
          }
          if let Some(f) = &mut self.fortress {
@@ -187,7 +257,7 @@ index 151febe..3b332ee 100644
              let fixed = self
                  .doors
                  .iter()
-@@ -1108,6 +1113,7 @@ impl Interactions {
+@@ -1109,6 +1114,7 @@ impl Interactions {
              }
          }
          if let Some(village) = &mut self.village {
@@ -195,7 +265,7 @@ index 151febe..3b332ee 100644
              let fixed = self
                  .doors
                  .iter()
-@@ -1117,6 +1123,7 @@ impl Interactions {
+@@ -1118,6 +1124,7 @@ impl Interactions {
              village.advance(dt, map, world, player, &fixed)?;
          }
          if let Some(school) = &mut self.school {
@@ -203,7 +273,7 @@ index 151febe..3b332ee 100644
              let fixed = self
                  .doors
                  .iter()
-@@ -1127,6 +1134,7 @@ impl Interactions {
+@@ -1128,6 +1135,7 @@ impl Interactions {
              school.advance(dt, map, world, player, &fixed)?;
          }
          if let Some(gym) = &mut self.gym {
@@ -211,7 +281,7 @@ index 151febe..3b332ee 100644
              let fixed = self
                  .doors
                  .iter()
-@@ -1138,6 +1146,7 @@ impl Interactions {
+@@ -1139,6 +1147,7 @@ impl Interactions {
              gym.advance(clock, map, world, player, &fixed)?;
          }
          if let Some(s) = &mut self.school2 {
@@ -219,7 +289,7 @@ index 151febe..3b332ee 100644
              let fixed = self
                  .doors
                  .iter()
-@@ -1147,7 +1156,10 @@ impl Interactions {
+@@ -1148,7 +1157,10 @@ impl Interactions {
                  .collect::<Vec<_>>();
              s.advance(dt, map, world, player, &fixed)?;
          }
@@ -246,7 +316,7 @@ index cd3a6b6..a3d11e9 100644
              invert_mouse: false,
              camera_distance: 132.,
 diff --git a/src/render.rs b/src/render.rs
-index 40c29c8..d840c6f 100644
+index 2b5445b..5420d50 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -28,6 +28,30 @@ pub use water_check::check as check_water;
@@ -280,7 +350,7 @@ index 40c29c8..d840c6f 100644
  pub(crate) const BLEND_COUNT: usize = 109;
  
  const VERTEX: &str = r#"#version 100
-@@ -1173,8 +1197,9 @@ impl Scene {
+@@ -1175,8 +1199,9 @@ impl Scene {
                      .copied()
                      .filter(|_| !separate)
                      .filter(|&i| {
@@ -292,7 +362,7 @@ index 40c29c8..d840c6f 100644
                      });
                  let bi = if let Some(i) = existing {
                      i
-@@ -1479,6 +1504,15 @@ impl Scene {
+@@ -1481,6 +1506,15 @@ impl Scene {
              }
          }
          println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
@@ -309,10 +379,10 @@ index 40c29c8..d840c6f 100644
              camera_portals,
              rope_shapes,
 diff --git a/src/texture.rs b/src/texture.rs
-index 4973d0b..e5fbf18 100644
+index deddd25..c5b4896 100644
 --- a/src/texture.rs
 +++ b/src/texture.rs
-@@ -99,6 +99,79 @@ pub fn resolve(
+@@ -107,6 +107,79 @@ pub fn resolve(
  }
  
  pub fn decode(assets: &mut Assets, name: &str) -> Result<RgbaImage> {
@@ -390,9 +460,9 @@ index 4973d0b..e5fbf18 100644
 +
 +fn decode_full(assets: &mut Assets, name: &str) -> Result<RgbaImage> {
      let bytes = assets.read(name)?;
+     let _stage = crate::frame_profile::load_stage("texture_decode");
      if name.ends_with(".ftx") {
-         return decode_ftx(&bytes).with_context(|| name.to_owned());
-@@ -143,4 +216,36 @@ mod tests {
+@@ -180,4 +253,36 @@ mod tests {
          assert!(decode_ftx(&b).is_err());
          assert!(decode_ftx(&[]).is_err());
      }
@@ -430,7 +500,7 @@ index 4973d0b..e5fbf18 100644
 +    }
  }
 diff --git a/src/viewer.rs b/src/viewer.rs
-index 2a7bd54..1c558f5 100644
+index bb66d3d..205193a 100644
 --- a/src/viewer.rs
 +++ b/src/viewer.rs
 @@ -14,7 +14,9 @@ use anyhow::{Context, Result};
@@ -469,9 +539,9 @@ index 2a7bd54..1c558f5 100644
  }
  
  use crate::render::Scene;
-@@ -883,7 +897,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
-     if crate::ui_probe::enabled() { crate::ui_probe::solo("solo-initial", &game_snapshot!()); }
-     loop {
+@@ -888,7 +902,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         // Only completed active frames include the wait for presentation.
+         let interval_start = crate::frame_profile::interval_start();
          crate::ui_probe::screen(if paused { "solo-paused" } else { "solo-play" }, &[], "");
 +        crate::frame_profile::tick();
          let mut frame_profile = crate::frame_profile::span("frame_cpu");
@@ -479,7 +549,7 @@ index 2a7bd54..1c558f5 100644
          input.update(&preferences, window_focused());
          let overlay_before = menu || inventory_menu || console.open || paused;
          let context_before = (menu, inventory_menu, console.open, paused);
-@@ -1694,6 +1710,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1699,6 +1715,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              }
              clock.pause();
          }
@@ -487,7 +557,7 @@ index 2a7bd54..1c558f5 100644
          if menu || console_map {
              clock.pause();
              let mut chapter_action = None;
-@@ -1871,6 +1888,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1881,6 +1898,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                          }
                      }
                  }
@@ -495,7 +565,7 @@ index 2a7bd54..1c558f5 100644
                  events.merge(interactions.update(
                      world_dt,
                      &scene.map,
-@@ -1879,6 +1897,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1889,6 +1907,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                      aim,
                      use_pressed && owner == UseOwner::World,
                  )?);
@@ -503,15 +573,15 @@ index 2a7bd54..1c558f5 100644
                  if events.damage > 0. {
                      stats.damage(events.damage);
                      hud.announce("Hazard / Sanity lost");
-@@ -1966,6 +1985,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
-                         control = Controls::default();
+@@ -1980,6 +1999,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                         player.velocity = Vec3::Z * player.velocity.z;
                      }
                      scene.world.set_weapon_obstacles(alice.ice_targets());
 +                    let _physics = crate::frame_profile::part("player_physics");
                      clock.advance(elapsed as f64, &scene.world, &mut player, control);
                  }
                  pos = player.eye();
-@@ -2082,6 +2102,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2096,6 +2116,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          } else {
              clock.pause();
          }
@@ -519,7 +589,7 @@ index 2a7bd54..1c558f5 100644
          let story_active = !paused
              && !menu
              && !inventory_menu
-@@ -2336,6 +2357,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2351,6 +2372,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                  }
              }
          }
@@ -527,7 +597,7 @@ index 2a7bd54..1c558f5 100644
          if !paused && !menu && !inventory_menu && !console_input && focused && stats.alive() {
              environment_clock += world_dt;
              steam.animate(environment_clock);
-@@ -2473,6 +2495,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2488,6 +2510,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              player.knockback(f.impulse);
              audio.feedback(&f);
          }
@@ -535,7 +605,7 @@ index 2a7bd54..1c558f5 100644
          npcs.summon(alice.ally_target());
          npcs.activate_levels(&interactions.levels);
          npcs.notarget(stats.ignores_alice());
-@@ -2529,6 +2552,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2544,6 +2567,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          }
          let death_animation =
              !stats.alive() && focused && !paused && !menu && !inventory_menu && !console_input;
@@ -543,7 +613,7 @@ index 2a7bd54..1c558f5 100644
          let mut targets = if story.busy() {
              Vec::new()
          } else {
-@@ -2724,6 +2748,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2743,6 +2767,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if let Some((time, finished)) = rage_scene {
              alice.rage_scene(time, finished, &player);
          }
@@ -551,7 +621,7 @@ index 2a7bd54..1c558f5 100644
          let mut pand_camera = interactions.camera_after(
              interactions
                  .duchess
-@@ -2880,6 +2905,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2899,6 +2924,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if let Some(distance) = interactions.levels.iter().find_map(|s| s.ctl.fog_distance()) {
              scene.atmosphere.distance.w = distance;
          }
@@ -559,7 +629,7 @@ index 2a7bd54..1c558f5 100644
          clear_background(scene.atmosphere.background());
          let world_camera = Camera3D {
              position: camera,
-@@ -2939,6 +2965,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2958,6 +2984,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              &scene.atmosphere,
              fullbright,
          );
@@ -567,7 +637,7 @@ index 2a7bd54..1c558f5 100644
          scene.draw(camera, environment_clock, fullbright, false, &transforms);
          if show_alice && stats.invisible <= 0. {
              crate::lighting::shadow(&scene.world, player.feet, 22.);
-@@ -3011,6 +3038,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3031,6 +3058,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          }
          crate::lighting::flares(camera, (target - camera).normalize_or_zero());
          crate::render_fx::finish();
@@ -575,7 +645,7 @@ index 2a7bd54..1c558f5 100644
          if !third_person
              && !pand_cinematic
              && !flying
-@@ -3024,6 +3052,21 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3044,6 +3072,21 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if saves_enabled {
              save_frame.update();
          }
@@ -597,7 +667,7 @@ index 2a7bd54..1c558f5 100644
          set_default_camera();
          if active {
              use crate::interaction::friendly::{use_owner, UseOwner};
-@@ -3370,6 +3413,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3390,6 +3433,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                  }
              }
          }
@@ -605,7 +675,7 @@ index 2a7bd54..1c558f5 100644
          if !active { frame_profile.cancel(); }
          drop(frame_profile);
          frame += 1;
-@@ -3389,7 +3433,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3409,7 +3453,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if context_before != (menu, inventory_menu, console.open, paused) {
              input.suppress();
          }
@@ -622,9 +692,9 @@ index 2a7bd54..1c558f5 100644
 +        let present = crate::frame_profile::span("present");
          next_frame().await;
 +        drop(present);
-     }
-     if saves_enabled && played && stats.alive() && options.frames.is_none() && !post_game {
-         if let Err(e) =
+         if active {
+             crate::frame_profile::record_interval(interval_start);
+         }
 diff --git a/src/village.rs b/src/village.rs
 index 54977a5..abde475 100644
 --- a/src/village.rs

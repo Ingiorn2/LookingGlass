@@ -114,8 +114,12 @@ mem_logger=$!
 # Its per-event messages would flood the log, so they are discarded.
 $GPTOKEYB2 "looking-glass" -c "$GAMEDIR/$gptk_filename" > /dev/null 2>&1 &
 
+# LOOKING_GLASS_LINUX_PAD=0: the game's own gamepad reader stays off, because
+# gptokeyb already turns the pad into keyboard and mouse (otherwise every
+# stick and button would act twice).
 game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXTURE_MAX"
-  LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" MINIQUAD_BUFFER_REALLOC="$BUFFER_REALLOC")
+  LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" MINIQUAD_BUFFER_REALLOC="$BUFFER_REALLOC"
+  LOOKING_GLASS_LINUX_PAD=0)
 game_args=(--data "$DATADIR")
 if [ "$BENCHMARK" = "1" ]; then
   rm -rf "$GAMEDIR/profile"
