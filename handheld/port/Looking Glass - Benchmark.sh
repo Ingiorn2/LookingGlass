@@ -1,6 +1,7 @@
 #!/bin/bash
-# Benchmark: loads the first level, draws 200 frames without input and quits.
-# Writes ports/lookingglass/log-bench.txt with a timing report at the end.
+# Benchmark: loads the first level, draws 200 frames without input and quits,
+# four times (normal game plus three experiments), about 7 minutes in total.
+# Writes ports/lookingglass/log-bench.txt with the timing reports at the end.
 # Do not press anything.
 export BENCHMARK=1
 here=$(dirname "$(readlink -f "$0")")

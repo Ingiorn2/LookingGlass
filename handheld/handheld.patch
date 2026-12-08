@@ -13,10 +13,10 @@ index 19aec99..828d816 100644
  # Already present through ZIP; use the same pinned codec for bounded co-op state.
  flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 diff --git a/src/frame_profile.rs b/src/frame_profile.rs
-index 6e7f012..ce0d5b0 100644
+index 6e7f012..a022239 100644
 --- a/src/frame_profile.rs
 +++ b/src/frame_profile.rs
-@@ -1,14 +1,113 @@
+@@ -1,14 +1,143 @@
  //! Optional local CPU profiling; inactive during ordinary play.
 +//!
 +//! Frame measurements end up in the report in three ways:
@@ -49,6 +49,36 @@ index 6e7f012..ce0d5b0 100644
 +    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 +    *ON.get_or_init(|| {
 +        enabled() && std::env::var("LOOKING_GLASS_GPU_SYNC").is_ok_and(|v| v.trim() != "0")
++    })
++}
++/// Benchmark-only experiments named in LOOKING_GLASS_DIAG (comma separated),
++/// such as "quarter", "simple_shader" or "no_transparent". Ignored unless
++/// profiling is on, so ordinary play never changes.
++pub fn diag(name: &str) -> bool {
++    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
++    enabled()
++        && LIST
++            .get_or_init(|| {
++                std::env::var("LOOKING_GLASS_DIAG")
++                    .unwrap_or_default()
++                    .split(',')
++                    .map(|s| s.trim().to_owned())
++                    .filter(|s| !s.is_empty())
++                    .collect()
++            })
++            .iter()
++            .any(|s| s == name)
++}
++/// Fixed frame time in seconds for benchmarks (LOOKING_GLASS_BENCH_DT), so
++/// every run simulates the same moments of the level whatever its speed.
++pub fn fixed_dt() -> Option<f32> {
++    static DT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
++    *DT.get_or_init(|| {
++        enabled()
++            .then(|| std::env::var("LOOKING_GLASS_BENCH_DT").ok())
++            .flatten()
++            .and_then(|v| v.trim().parse::<f32>().ok())
++            .filter(|dt| *dt > 0. && *dt <= 0.1)
 +    })
 +}
 +fn push(label: &'static str, value: f64) {
@@ -132,7 +162,7 @@ index 6e7f012..ce0d5b0 100644
  pub struct Span {
      label: &'static str,
      start: Option<Instant>,
-@@ -36,14 +135,7 @@ pub fn record_interval(start: Option<Instant>) {
+@@ -36,14 +165,7 @@ pub fn record_interval(start: Option<Instant>) {
  impl Drop for Span {
      fn drop(&mut self) {
          if let Some(start) = self.start {
@@ -148,7 +178,7 @@ index 6e7f012..ce0d5b0 100644
          }
      }
  }
-@@ -124,8 +216,22 @@ fn distribution(v: &[f64]) -> serde_json::Value {
+@@ -124,8 +246,22 @@ fn distribution(v: &[f64]) -> serde_json::Value {
      let tail = &samples[n - n.div_ceil(100)..];
      let worst_one_percent =
          (!tail.is_empty()).then(|| tail.iter().sum::<f64>() / tail.len() as f64);
@@ -172,7 +202,7 @@ index 6e7f012..ce0d5b0 100644
  }
  
  pub fn report(map: &str) -> anyhow::Result<()> {
-@@ -135,7 +241,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
+@@ -135,7 +271,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
      let mut report = SAMPLES.with(|s| {
          s.borrow()
              .iter()
@@ -181,7 +211,7 @@ index 6e7f012..ce0d5b0 100644
              .collect::<BTreeMap<_, _>>()
      });
      LOAD.with(|s| {
-@@ -174,6 +280,15 @@ mod tests {
+@@ -174,6 +310,15 @@ mod tests {
          assert_eq!(load.stages["read"].exclusive, ms(5));
      }
  
@@ -316,7 +346,7 @@ index cd3a6b6..a3d11e9 100644
              invert_mouse: false,
              camera_distance: 132.,
 diff --git a/src/render.rs b/src/render.rs
-index 2b5445b..5420d50 100644
+index 2b5445b..3deeb67 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -28,6 +28,30 @@ pub use water_check::check as check_water;
@@ -350,7 +380,44 @@ index 2b5445b..5420d50 100644
  pub(crate) const BLEND_COUNT: usize = 109;
  
  const VERTEX: &str = r#"#version 100
-@@ -1175,8 +1199,9 @@ impl Scene {
+@@ -76,6 +100,20 @@ void main(){
+  }
+  gl_FragColor=vec4(rgb,alpha);
+ }"#;
++/// Benchmark-only stand-in for FRAGMENT: same inputs, no discards, cutouts,
++/// dynamic lights, fog or effects.
++const SIMPLE_FRAGMENT: &str = r#"#version 100
++precision mediump float;
++varying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color;
++uniform sampler2D Texture; uniform sampler2D LightAtlas; uniform vec2 AtlasGrid; uniform vec4 Gain;
++// LIGHTS
++// FOG
++void main(){
++ vec4 diffuse=texture2D(Texture,uv);
++ vec3 lighting=max(color.rgb,vec3(0.18));
++ if(lm.z>0.5){float index=floor(lm.z-1.0+0.1);vec2 tile=vec2(mod(index,AtlasGrid.x),floor(index/AtlasGrid.x));lighting=texture2D(LightAtlas,(tile+clamp(lm.xy,vec2(0.5/128.0),vec2(127.5/128.0)))/AtlasGrid).rgb*2.0;}
++ gl_FragColor=vec4(diffuse.rgb*lighting*Gain.rgb,diffuse.a*Gain.a*color.a);
++}"#;
+ struct Layer {
+     spec: Stage,
+     textures: Vec<Texture2D>,
+@@ -303,7 +341,14 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+             return Ok(material);
+         }
+         let _stage = crate::frame_profile::load_stage("world_pipeline_create");
+-        let fragment = crate::lighting::fragment(&crate::environment::fragment(FRAGMENT));
++        // Benchmark experiment: texture and lightmap only, to see how much of
++        // the GPU time the full world shader takes.
++        let source = if crate::frame_profile::diag("simple_shader") {
++            SIMPLE_FRAGMENT
++        } else {
++            FRAGMENT
++        };
++        let fragment = crate::lighting::fragment(&crate::environment::fragment(source));
+         let mut uniforms = vec![
+             UniformDesc::new("AtlasGrid", UniformType::Float2),
+             UniformDesc::new("Fullbright", UniformType::Float1),
+@@ -1175,8 +1220,9 @@ impl Scene {
                      .copied()
                      .filter(|_| !separate)
                      .filter(|&i| {
@@ -362,7 +429,7 @@ index 2b5445b..5420d50 100644
                      });
                  let bi = if let Some(i) = existing {
                      i
-@@ -1481,6 +1506,15 @@ impl Scene {
+@@ -1481,6 +1527,15 @@ impl Scene {
              }
          }
          println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
@@ -378,6 +445,28 @@ index 2b5445b..5420d50 100644
          Ok(Self {
              camera_portals,
              rope_shapes,
+diff --git a/src/render_fx.rs b/src/render_fx.rs
+index 3b18b44..9ea7db0 100644
+--- a/src/render_fx.rs
++++ b/src/render_fx.rs
+@@ -217,6 +217,17 @@ pub fn finish() -> (usize, usize) {
+             f.projection,
+         )
+     });
++    if crate::frame_profile::diag("no_transparent") {
++        // Benchmark experiment: drop every transparent surface and effect.
++        drop(groups);
++        FRAME.with(|f| {
++            let mut f = f.borrow_mut();
++            f.active = false;
++            f.retained.clear();
++        });
++        gl_use_default_material();
++        return (0, dropped);
++    }
+     // Sorting triangles rather than whole objects fixes effects on opposite sides
+     // of one water surface. All layers of a triangle stay in authored order.
+     let mut order = Vec::new();
 diff --git a/src/texture.rs b/src/texture.rs
 index deddd25..c5b4896 100644
 --- a/src/texture.rs
@@ -500,7 +589,7 @@ index deddd25..c5b4896 100644
 +    }
  }
 diff --git a/src/viewer.rs b/src/viewer.rs
-index bb66d3d..205193a 100644
+index bb66d3d..7ad0390 100644
 --- a/src/viewer.rs
 +++ b/src/viewer.rs
 @@ -14,7 +14,9 @@ use anyhow::{Context, Result};
@@ -549,6 +638,15 @@ index bb66d3d..205193a 100644
          input.update(&preferences, window_focused());
          let overlay_before = menu || inventory_menu || console.open || paused;
          let context_before = (menu, inventory_menu, console.open, paused);
+@@ -1020,7 +1036,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             next_frame().await;
+             continue;
+         }
+-        let elapsed = get_frame_time();
++        let elapsed = crate::frame_profile::fixed_dt().unwrap_or_else(get_frame_time);
+         let mut weapon_click;
+         let mut weapon_input_enabled = false;
+         let mut pending_transition = None;
 @@ -1699,6 +1715,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              }
              clock.pause();
@@ -629,23 +727,58 @@ index bb66d3d..205193a 100644
          clear_background(scene.atmosphere.background());
          let world_camera = Camera3D {
              position: camera,
-@@ -2958,6 +2984,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2915,6 +2941,14 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             ..Default::default()
+         };
+         set_camera(&world_camera);
++        if crate::frame_profile::diag("quarter") {
++            // Benchmark experiment: shade only the middle quarter of the screen.
++            // If the GPU time drops about fourfold, it is spent per pixel.
++            let (w, h) = (screen_width() as i32, screen_height() as i32);
++            unsafe { get_internal_gl() }
++                .quad_gl
++                .scissor(Some((w / 4, h / 4, w / 2, h / 2)));
++        }
+         let mut transforms = interactions.transforms();
+         transforms.extend(scene.world.traversal.transforms(&player));
+         let rope_hand = interactions
+@@ -2958,7 +2992,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              &scene.atmosphere,
              fullbright,
          );
 +        profile_phases.mark("p08_scene_prepare");
          scene.draw(camera, environment_clock, fullbright, false, &transforms);
++        profile_phases.mark("p09a_scene");
          if show_alice && stats.invisible <= 0. {
              crate::lighting::shadow(&scene.world, player.feet, 22.);
-@@ -3031,6 +3058,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         }
+@@ -2972,6 +3008,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             &scene.atmosphere,
+             fullbright,
+         );
++        profile_phases.mark("p09b_alice_npcs");
+         level_art.story_pose(&story);
+         level_art.draw(&interactions, &hints, &scene.atmosphere, camera, fullbright);
+         impacts.draw(camera);
+@@ -2983,6 +3020,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             camera,
+             pickup_clock,
+         );
++        profile_phases.mark("p09c_level_art_pickups");
+         {
+             scene.draw_with_particles(
+                 camera,
+@@ -3030,7 +3068,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             hud.draw_pickups(&pickups, &stats, camera, pickup_clock);
          }
          crate::lighting::flares(camera, (target - camera).normalize_or_zero());
++        profile_phases.mark("p09d_particles_effects");
          crate::render_fx::finish();
-+        profile_phases.mark("p09_world_draw");
++        profile_phases.mark("p09e_transparent_queue");
          if !third_person
              && !pand_cinematic
              && !flying
-@@ -3044,6 +3072,21 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3044,6 +3084,24 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if saves_enabled {
              save_frame.update();
          }
@@ -664,10 +797,13 @@ index bb66d3d..205193a 100644
 +            }
 +        }
 +        profile_phases.mark("p11_world_submit");
++        if crate::frame_profile::diag("quarter") {
++            unsafe { get_internal_gl() }.quad_gl.scissor(None);
++        }
          set_default_camera();
          if active {
              use crate::interaction::friendly::{use_owner, UseOwner};
-@@ -3390,6 +3433,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3390,6 +3448,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                  }
              }
          }
@@ -675,7 +811,7 @@ index bb66d3d..205193a 100644
          if !active { frame_profile.cancel(); }
          drop(frame_profile);
          frame += 1;
-@@ -3409,7 +3453,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3409,7 +3468,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if context_before != (menu, inventory_menu, console.open, paused) {
              input.suppress();
          }
@@ -696,10 +832,37 @@ index bb66d3d..205193a 100644
              crate::frame_profile::record_interval(interval_start);
          }
 diff --git a/src/village.rs b/src/village.rs
-index 54977a5..abde475 100644
+index 54977a5..0b38c65 100644
 --- a/src/village.rs
 +++ b/src/village.rs
-@@ -428,10 +428,12 @@ impl Village {
+@@ -56,6 +56,18 @@ struct Object {
+     time: f32,
+     solid: bool,
+     collider: Collider,
++    /// Local corners and edges of the solid brushes, solved once; placing it
++    /// is much cheaper than rebuilding the collider from the map each step.
++    shape: crate::collision::model_shape::Template,
++}
++/// Moving pieces are placed from their cached shape (as other level movers
++/// do). LOOKING_GLASS_CACHED_SHAPES=0 rebuilds them from the map every step,
++/// as before.
++fn cached_shapes() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("LOOKING_GLASS_CACHED_SHAPES").map_or(true, |v| v.trim() != "0")
++    })
+ }
+ pub struct Village {
+     pub cinema: cinema::Cinema,
+@@ -358,6 +370,7 @@ impl Village {
+                 pose,
+                 time: 0.,
+                 collider: Collider::model(map, model, pose.origin, pose.rotation(), true)?,
++                shape: crate::collision::model_shape::Template::brush_model(map, model)?,
+             });
+         }
+         Ok(Self {
+@@ -428,10 +441,12 @@ impl Village {
          players: &mut [&mut Player], fixed: &[Collider],
      ) -> Result<()> {
          if dt <= 0. { return Ok(()); }
@@ -712,20 +875,25 @@ index 54977a5..abde475 100644
              if self.hatch_open {
                  self.hatch_time = (self.hatch_time + step).min(1.);
              }
-@@ -445,8 +447,12 @@ impl Village {
+@@ -445,8 +460,16 @@ impl Village {
                      self.objects[i].time += step;
                      continue;
                  }
+-                let collider = Collider::model(map, o.model, next.origin, next.rotation(), true)?;
 +                crate::frame_profile::count("n_village_moves", 1);
 +                let build = crate::frame_profile::part("village_collider_build");
-                 let collider = Collider::model(map, o.model, next.origin, next.rotation(), true)?;
++                let collider = if cached_shapes() {
++                    o.shape.at(next.origin, next.rotation())
++                } else {
++                    Collider::model(map, o.model, next.origin, next.rotation(), true)?
++                };
 +                drop(build);
                  let solid = o.solid && !(o.name == "openthis" && self.hatch_open);
 +                let dynamic = crate::frame_profile::part("village_set_dynamic");
                  world.set_dynamic(
                      fixed
                          .iter()
-@@ -462,16 +468,21 @@ impl Village {
+@@ -462,16 +485,21 @@ impl Village {
                          )
                          .collect(),
                  );

@@ -19,9 +19,14 @@ BUFFER_REALLOC=${BUFFER_REALLOC:-1}
 # kernel supports it. It is removed again when the game exits.
 USE_ZRAM=${USE_ZRAM:-1}
 # 1 = benchmark: load the first level, draw BENCH_FRAMES frames with no input,
-# quit, and write the engine's timing report to the log.
+# quit, and write the engine's timing report to the log. It does this once per
+# entry in BENCH_VARIANTS: "base" is the normal game, the others are
+# experiments that only exist in benchmarks (quarter = shade only the middle
+# quarter of the screen, simple_shader = plain world shader, no_transparent =
+# no transparent surfaces or effects). The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
+BENCH_VARIANTS=${BENCH_VARIANTS:-"base quarter simple_shader no_transparent"}
 # Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
 # the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
 GPU_SYNC=${GPU_SYNC:-1}
@@ -112,7 +117,12 @@ mem_logger=$!
 
 # Gamepad -> keyboard/mouse, so the game sees the controls it uses on PC.
 # Its per-event messages would flood the log, so they are discarded.
-$GPTOKEYB2 "looking-glass" -c "$GAMEDIR/$gptk_filename" > /dev/null 2>&1 &
+# Westonpack also watches it as the signal to close.
+start_gptokeyb() {
+  pidof gptokeyb2 > /dev/null 2>&1 && return
+  $GPTOKEYB2 "looking-glass" -c "$GAMEDIR/$gptk_filename" > /dev/null 2>&1 &
+}
+start_gptokeyb
 
 # LOOKING_GLASS_LINUX_PAD=0: the game's own gamepad reader stays off, because
 # gptokeyb already turns the pad into keyboard and mouse (otherwise every
@@ -121,26 +131,39 @@ game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXT
   LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" MINIQUAD_BUFFER_REALLOC="$BUFFER_REALLOC"
   LOOKING_GLASS_LINUX_PAD=0)
 game_args=(--data "$DATADIR")
-if [ "$BENCHMARK" = "1" ]; then
-  rm -rf "$GAMEDIR/profile"
-  game_env+=(LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile" LOOKING_GLASS_GPU_SYNC="$GPU_SYNC")
-  game_args+=(--map gvillage --frames "$BENCH_FRAMES")
-  echo "BENCHMARK start $(date +%T): gvillage, $BENCH_FRAMES frames"
-fi
 
 # headless + crusty_x11egl = an X11 window with OpenGL ES through EGL.
-$ESUDO env CRUSTY_BLOCK_INPUT=1 \
-$weston_dir/westonwrap.sh headless noop kiosk crusty_x11egl \
-"${game_env[@]}" "$GAMEDIR/looking-glass" "${game_args[@]}"
+run_game() {
+  $ESUDO env CRUSTY_BLOCK_INPUT=1 \
+  $weston_dir/westonwrap.sh headless noop kiosk crusty_x11egl "$@"
+}
 
 if [ "$BENCHMARK" = "1" ]; then
-  echo "BENCHMARK end $(date +%T)"
+  rm -rf "$GAMEDIR/profile"
+  for variant in $BENCH_VARIANTS; do
+    diag=""
+    [ "$variant" != "base" ] && diag="$variant"
+    start_gptokeyb
+    echo "BENCHMARK $variant start $(date +%T): gvillage, $BENCH_FRAMES frames"
+    # BENCH_DT: every frame advances the game by 0.05 s, so all variants show
+    # the same moments of the level however fast they run.
+    run_game "${game_env[@]}" LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile/$variant" \
+      LOOKING_GLASS_GPU_SYNC="$GPU_SYNC" LOOKING_GLASS_BENCH_DT=0.05 LOOKING_GLASS_DIAG="$diag" \
+      "$GAMEDIR/looking-glass" "${game_args[@]}" --map gvillage --frames "$BENCH_FRAMES"
+    echo "BENCHMARK $variant end $(date +%T)"
+  done
   echo "Engine timing report: per frame, median / 95th percentile / mean."
   echo "Plain names are milliseconds, names starting with n_ are counts."
-  echo "frame_total = whole frame; p01..p12 = the engine's work in order;"
+  echo "frame_interval = whole frame; p01..p12 = the engine's work in order;"
   echo "gl_submit_* / driver_* = handing geometry to the graphics driver;"
   echo "gpu_wait* = waiting for the graphics chip; present = showing the frame."
-  cat "$GAMEDIR/profile/gvillage.json" 2>/dev/null || echo "(no report written)"
+  for variant in $BENCH_VARIANTS; do
+    echo "=== REPORT $variant ==="
+    cat "$GAMEDIR/profile/$variant/gvillage.json" 2>/dev/null || echo "(no report written)"
+    echo
+  done
+else
+  run_game "${game_env[@]}" "$GAMEDIR/looking-glass" "${game_args[@]}"
 fi
 
 kill "$mem_logger" 2>/dev/null
