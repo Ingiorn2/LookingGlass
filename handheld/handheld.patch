@@ -678,7 +678,7 @@ index deddd25..c5b4896 100644
 +    }
  }
 diff --git a/src/viewer.rs b/src/viewer.rs
-index bb66d3d..7ad0390 100644
+index bb66d3d..f36317e 100644
 --- a/src/viewer.rs
 +++ b/src/viewer.rs
 @@ -14,7 +14,9 @@ use anyhow::{Context, Result};
@@ -717,7 +717,63 @@ index bb66d3d..7ad0390 100644
  }
  
  use crate::render::Scene;
-@@ -888,7 +902,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -190,36 +204,47 @@ impl LevelArt {
+         fullbright: bool,
+     ) {
+         if let (Some(a), Some(f)) = (&mut self.fortress, &i.fortress) {
++            let _art = crate::frame_profile::part("art_fortress");
+             a.draw(f, atmosphere, camera, fullbright);
+         }
+         if let Some(a) = &mut self.cheshire {
++            let _art = crate::frame_profile::part("art_cheshire");
+             a.draw(hints, atmosphere, camera, fullbright);
+         }
+         if let (Some(a), Some(s)) = (&mut self.school, &i.school) {
++            let _art = crate::frame_profile::part("art_school");
+             a.draw(s, fullbright, atmosphere, camera);
+         }
+         if let (Some(a), Some(v)) = (&mut self.village, &i.village) {
++            let _art = crate::frame_profile::part("art_village");
+             a.draw(&v.cinema, atmosphere, camera, fullbright);
+         }
+         if let (Some(a), Some(s)) = (&mut self.pandemonium, &i.pandemonium) {
++            let _art = crate::frame_profile::part("art_pandemonium");
+             a.draw(s, fullbright, atmosphere, camera);
+         }
+         if let (Some(a), Some(s)) = (&mut self.beyond, &i.beyond) {
++            let _art = crate::frame_profile::part("art_beyond");
+             a.draw(s, fullbright, atmosphere, camera);
+         }
+         if let (Some(a), Some(s)) = (&mut self.pool, &i.pool) {
++            let _art = crate::frame_profile::part("art_pool");
+             a.draw(s, fullbright, atmosphere, camera);
+         }
+         if let (Some(a), Some(s)) = (&mut self.gym, &i.gym) {
++            let _art = crate::frame_profile::part("art_gym");
+             a.draw(s, fullbright, atmosphere, camera);
+         }
+         if let (Some(a), Some(s)) = (&mut self.duchess, &i.duchess) {
++            let _art = crate::frame_profile::part("art_duchess");
+             a.draw(s, fullbright, atmosphere, camera);
+         }
+         if let (Some(a), Some(s)) = (&mut self.school2, &i.school2) {
++            let _art = crate::frame_profile::part("art_school2");
+             a.draw(s, fullbright, atmosphere, camera);
+         }
+         if let (Some(a), Some(s)) = (&mut self.encounters, &i.encounters) {
++            let _art = crate::frame_profile::part("art_encounters");
+             a.school_staging = i
+                 .school
+                 .as_ref()
+@@ -228,6 +253,7 @@ impl LevelArt {
+         }
+         for (art, slot) in self.levels.iter_mut().zip(&i.levels) {
+             if let Some(a) = art {
++                let _art = crate::frame_profile::part("art_levels");
+                 a.draw(&*slot.ctl, atmosphere, camera, fullbright);
+             }
+         }
+@@ -888,7 +914,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          // Only completed active frames include the wait for presentation.
          let interval_start = crate::frame_profile::interval_start();
          crate::ui_probe::screen(if paused { "solo-paused" } else { "solo-play" }, &[], "");
@@ -727,7 +783,7 @@ index bb66d3d..7ad0390 100644
          input.update(&preferences, window_focused());
          let overlay_before = menu || inventory_menu || console.open || paused;
          let context_before = (menu, inventory_menu, console.open, paused);
-@@ -1020,7 +1036,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1020,7 +1048,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              next_frame().await;
              continue;
          }
@@ -736,7 +792,7 @@ index bb66d3d..7ad0390 100644
          let mut weapon_click;
          let mut weapon_input_enabled = false;
          let mut pending_transition = None;
-@@ -1699,6 +1715,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1699,6 +1727,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              }
              clock.pause();
          }
@@ -744,7 +800,7 @@ index bb66d3d..7ad0390 100644
          if menu || console_map {
              clock.pause();
              let mut chapter_action = None;
-@@ -1881,6 +1898,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1881,6 +1910,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                          }
                      }
                  }
@@ -752,7 +808,7 @@ index bb66d3d..7ad0390 100644
                  events.merge(interactions.update(
                      world_dt,
                      &scene.map,
-@@ -1889,6 +1907,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1889,6 +1919,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                      aim,
                      use_pressed && owner == UseOwner::World,
                  )?);
@@ -760,7 +816,7 @@ index bb66d3d..7ad0390 100644
                  if events.damage > 0. {
                      stats.damage(events.damage);
                      hud.announce("Hazard / Sanity lost");
-@@ -1980,6 +1999,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1980,6 +2011,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                          player.velocity = Vec3::Z * player.velocity.z;
                      }
                      scene.world.set_weapon_obstacles(alice.ice_targets());
@@ -768,7 +824,7 @@ index bb66d3d..7ad0390 100644
                      clock.advance(elapsed as f64, &scene.world, &mut player, control);
                  }
                  pos = player.eye();
-@@ -2096,6 +2116,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2096,6 +2128,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          } else {
              clock.pause();
          }
@@ -776,7 +832,7 @@ index bb66d3d..7ad0390 100644
          let story_active = !paused
              && !menu
              && !inventory_menu
-@@ -2351,6 +2372,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2351,6 +2384,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                  }
              }
          }
@@ -784,7 +840,7 @@ index bb66d3d..7ad0390 100644
          if !paused && !menu && !inventory_menu && !console_input && focused && stats.alive() {
              environment_clock += world_dt;
              steam.animate(environment_clock);
-@@ -2488,6 +2510,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2488,6 +2522,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              player.knockback(f.impulse);
              audio.feedback(&f);
          }
@@ -792,7 +848,7 @@ index bb66d3d..7ad0390 100644
          npcs.summon(alice.ally_target());
          npcs.activate_levels(&interactions.levels);
          npcs.notarget(stats.ignores_alice());
-@@ -2544,6 +2567,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2544,6 +2579,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          }
          let death_animation =
              !stats.alive() && focused && !paused && !menu && !inventory_menu && !console_input;
@@ -800,7 +856,7 @@ index bb66d3d..7ad0390 100644
          let mut targets = if story.busy() {
              Vec::new()
          } else {
-@@ -2743,6 +2767,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2743,6 +2779,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if let Some((time, finished)) = rage_scene {
              alice.rage_scene(time, finished, &player);
          }
@@ -808,7 +864,7 @@ index bb66d3d..7ad0390 100644
          let mut pand_camera = interactions.camera_after(
              interactions
                  .duchess
-@@ -2899,6 +2924,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2899,6 +2936,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if let Some(distance) = interactions.levels.iter().find_map(|s| s.ctl.fog_distance()) {
              scene.atmosphere.distance.w = distance;
          }
@@ -816,7 +872,7 @@ index bb66d3d..7ad0390 100644
          clear_background(scene.atmosphere.background());
          let world_camera = Camera3D {
              position: camera,
-@@ -2915,6 +2941,14 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2915,6 +2953,14 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              ..Default::default()
          };
          set_camera(&world_camera);
@@ -831,7 +887,7 @@ index bb66d3d..7ad0390 100644
          let mut transforms = interactions.transforms();
          transforms.extend(scene.world.traversal.transforms(&player));
          let rope_hand = interactions
-@@ -2958,7 +2992,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2958,7 +3004,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              &scene.atmosphere,
              fullbright,
          );
@@ -841,23 +897,28 @@ index bb66d3d..7ad0390 100644
          if show_alice && stats.invisible <= 0. {
              crate::lighting::shadow(&scene.world, player.feet, 22.);
          }
-@@ -2972,6 +3008,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2972,9 +3020,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              &scene.atmosphere,
              fullbright,
          );
 +        profile_phases.mark("p09b_alice_npcs");
          level_art.story_pose(&story);
          level_art.draw(&interactions, &hints, &scene.atmosphere, camera, fullbright);
++        profile_phases.mark("p09c1_level_art");
          impacts.draw(camera);
-@@ -2983,6 +3020,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
++        profile_phases.mark("p09c2_impacts");
+         power_art.draw(
+             &pickups,
+             &stats,
+@@ -2983,6 +3034,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              camera,
              pickup_clock,
          );
-+        profile_phases.mark("p09c_level_art_pickups");
++        profile_phases.mark("p09c3_power_pickups");
          {
              scene.draw_with_particles(
                  camera,
-@@ -3030,7 +3068,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3030,7 +3082,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              hud.draw_pickups(&pickups, &stats, camera, pickup_clock);
          }
          crate::lighting::flares(camera, (target - camera).normalize_or_zero());
@@ -867,7 +928,7 @@ index bb66d3d..7ad0390 100644
          if !third_person
              && !pand_cinematic
              && !flying
-@@ -3044,6 +3084,24 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3044,6 +3098,24 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if saves_enabled {
              save_frame.update();
          }
@@ -892,7 +953,7 @@ index bb66d3d..7ad0390 100644
          set_default_camera();
          if active {
              use crate::interaction::friendly::{use_owner, UseOwner};
-@@ -3390,6 +3448,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3390,6 +3462,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                  }
              }
          }
@@ -900,7 +961,7 @@ index bb66d3d..7ad0390 100644
          if !active { frame_profile.cancel(); }
          drop(frame_profile);
          frame += 1;
-@@ -3409,7 +3468,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3409,7 +3482,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if context_before != (menu, inventory_menu, console.open, paused) {
              input.suppress();
          }
