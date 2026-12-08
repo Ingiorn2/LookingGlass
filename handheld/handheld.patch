@@ -346,7 +346,7 @@ index cd3a6b6..a3d11e9 100644
              invert_mouse: false,
              camera_distance: 132.,
 diff --git a/src/render.rs b/src/render.rs
-index 2b5445b..3deeb67 100644
+index 2b5445b..c85f611 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -28,6 +28,30 @@ pub use water_check::check as check_water;
@@ -380,10 +380,36 @@ index 2b5445b..3deeb67 100644
  pub(crate) const BLEND_COUNT: usize = 109;
  
  const VERTEX: &str = r#"#version 100
-@@ -76,6 +100,20 @@ void main(){
+@@ -76,6 +100,46 @@ void main(){
   }
   gl_FragColor=vec4(rgb,alpha);
  }"#;
++/// The world fragment shader, changed only by benchmark experiments:
++/// "simple_shader" swaps in SIMPLE_FRAGMENT; "no_discard", "no_lights" and
++/// "no_fog" each remove one feature from the full shader, to see what it costs.
++fn diagnostic_fragment() -> String {
++    use crate::frame_profile::diag;
++    let mut source = if diag("simple_shader") { SIMPLE_FRAGMENT } else { FRAGMENT }.to_owned();
++    let mut knock_out = |name: &str, pairs: &[(&str, &str)]| {
++        if diag(name) {
++            let found = pairs.iter().map(|(old, _)| source.matches(old).count()).sum::<usize>();
++            for (old, new) in pairs {
++                source = source.replace(old, new);
++            }
++            println!("Benchmark shader experiment {name}: {found} places changed");
++        }
++    };
++    knock_out("no_discard", &[("discard;", "{}")]);
++    knock_out("no_lights", &[("rgb+=diffuse.rgb*dynamicLight(worldPosition)*Gain.rgb;", "")]);
++    knock_out(
++        "no_fog",
++        &[
++            ("float visible=fogged(vec3(1.0),1.0).r;", "float visible=1.0;"),
++            ("else if(FogMode>=0.0)rgb=fogged(rgb,FogMode);", ""),
++        ],
++    );
++    source
++}
 +/// Benchmark-only stand-in for FRAGMENT: same inputs, no discards, cutouts,
 +/// dynamic lights, fog or effects.
 +const SIMPLE_FRAGMENT: &str = r#"#version 100
@@ -401,23 +427,16 @@ index 2b5445b..3deeb67 100644
  struct Layer {
      spec: Stage,
      textures: Vec<Texture2D>,
-@@ -303,7 +341,14 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+@@ -303,7 +367,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
              return Ok(material);
          }
          let _stage = crate::frame_profile::load_stage("world_pipeline_create");
 -        let fragment = crate::lighting::fragment(&crate::environment::fragment(FRAGMENT));
-+        // Benchmark experiment: texture and lightmap only, to see how much of
-+        // the GPU time the full world shader takes.
-+        let source = if crate::frame_profile::diag("simple_shader") {
-+            SIMPLE_FRAGMENT
-+        } else {
-+            FRAGMENT
-+        };
-+        let fragment = crate::lighting::fragment(&crate::environment::fragment(source));
++        let fragment = crate::lighting::fragment(&crate::environment::fragment(&diagnostic_fragment()));
          let mut uniforms = vec![
              UniformDesc::new("AtlasGrid", UniformType::Float2),
              UniformDesc::new("Fullbright", UniformType::Float1),
-@@ -1175,8 +1220,9 @@ impl Scene {
+@@ -1175,8 +1239,9 @@ impl Scene {
                      .copied()
                      .filter(|_| !separate)
                      .filter(|&i| {
@@ -429,7 +448,7 @@ index 2b5445b..3deeb67 100644
                      });
                  let bi = if let Some(i) = existing {
                      i
-@@ -1481,6 +1527,15 @@ impl Scene {
+@@ -1481,6 +1546,15 @@ impl Scene {
              }
          }
          println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());

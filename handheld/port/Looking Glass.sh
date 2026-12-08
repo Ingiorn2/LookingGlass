@@ -23,10 +23,13 @@ USE_ZRAM=${USE_ZRAM:-1}
 # entry in BENCH_VARIANTS: "base" is the normal game, the others are
 # experiments that only exist in benchmarks (quarter = shade only the middle
 # quarter of the screen, simple_shader = plain world shader, no_transparent =
-# no transparent surfaces or effects). The picture may look wrong in them.
+# no transparent surfaces or effects; no_discard / no_lights / no_fog = the
+# full world shader without cut-out transparency / dynamic lights / fog).
+# Several can be combined with commas, e.g. "no_lights,no_fog".
+# The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
-BENCH_VARIANTS=${BENCH_VARIANTS:-"base quarter simple_shader no_transparent"}
+BENCH_VARIANTS=${BENCH_VARIANTS:-"no_discard no_lights no_fog"}
 # Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
 # the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
 GPU_SYNC=${GPU_SYNC:-1}
@@ -104,13 +107,20 @@ cd "$GAMEDIR" || exit 1
 # Every 2 seconds, write memory use to the log (lines start with "MEM").
 # game: VmRSS = all the game's RAM; RssAnon = its own data (heap), RssFile =
 # mapped files and code, RssShmem = shared memory (often graphics buffers).
+# cpu/gpu = current clock in MHz: the system lowers it when a chip is idle.
+cpufreq=/sys/devices/system/cpu/cpu0/cpufreq
+gpufreq=$(ls -d /sys/class/devfreq/* 2>/dev/null | grep -i -E "gpu|mali" | head -n 1)
+[ -z "$gpufreq" ] && gpufreq=$(ls -d /sys/class/devfreq/* 2>/dev/null | head -n 1)
+echo "CPU clock control: governor=$(cat $cpufreq/scaling_governor 2>/dev/null) min=$(($(cat $cpufreq/scaling_min_freq 2>/dev/null || echo 0) / 1000))MHz max=$(($(cat $cpufreq/scaling_max_freq 2>/dev/null || echo 0) / 1000))MHz"
+echo "GPU clock control: ${gpufreq:-none} governor=$(cat $gpufreq/governor 2>/dev/null) min=$(($(cat $gpufreq/min_freq 2>/dev/null || echo 0) / 1000000))MHz max=$(($(cat $gpufreq/max_freq 2>/dev/null || echo 0) / 1000000))MHz"
 (
   while true; do
     sleep 2
     pid=$(pidof looking-glass 2>/dev/null)
     game="game=?"
     [ -n "$pid" ] && game=$(awk '/^(VmRSS|RssAnon|RssFile|RssShmem):/ {sub(":", "", $1); printf "%s=%dMB ", $1, $2 / 1024}' "/proc/${pid%% *}/status" 2>/dev/null)
-    echo "MEM $(date +%T) $(free -m | awk '/Mem:/ {printf "used=%s avail=%s", $3, $7} /Swap:/ {printf " swap_used=%s", $3}') $game"
+    clocks="cpu=$(($(cat $cpufreq/scaling_cur_freq 2>/dev/null || echo 0) / 1000)) gpu=$(($(cat $gpufreq/cur_freq 2>/dev/null || echo 0) / 1000000))"
+    echo "MEM $(date +%T) $(free -m | awk '/Mem:/ {printf "used=%s avail=%s", $3, $7} /Swap:/ {printf " swap_used=%s", $3}') $clocks $game"
   done
 ) &
 mem_logger=$!

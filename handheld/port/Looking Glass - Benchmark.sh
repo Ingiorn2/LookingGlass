@@ -1,6 +1,6 @@
 #!/bin/bash
 # Benchmark: loads the first level, draws 200 frames without input and quits,
-# four times (normal game plus three experiments), about 7 minutes in total.
+# once per experiment in BENCH_VARIANTS (see Looking Glass.sh), a few minutes.
 # Writes ports/lookingglass/log-bench.txt with the timing reports at the end.
 # Do not press anything.
 export BENCHMARK=1
