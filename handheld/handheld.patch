@@ -13,15 +13,56 @@ index c61e07a..56c1887 100644
  # Already present through ZIP; use the same pinned codec for bounded co-op state.
  flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
 diff --git a/src/frame_profile.rs b/src/frame_profile.rs
-index 77b3062..6ceb7d6 100644
+index 77b3062..25a62b1 100644
 --- a/src/frame_profile.rs
 +++ b/src/frame_profile.rs
-@@ -5,6 +5,25 @@ fn enabled() -> bool {
+@@ -1,18 +1,109 @@
+ //! Optional local CPU profiling; inactive during ordinary play.
++//!
++//! Three kinds of measurement end up in the report:
++//! - `span`: one sample each time the guarded code runs;
++//! - `part`, `count` and `Phases::mark`: summed over a frame and recorded once
++//!   per frame by `tick`, so code that runs several times a frame (or not at
++//!   all) still yields one comparable number per frame;
++//! - GPU traffic counters from the patched miniquad, also once per frame.
++//!
++//! Labels starting with `n_` are counts, everything else is milliseconds.
+ use std::{cell::RefCell, collections::BTreeMap, time::Instant};
+-thread_local! { static SAMPLES: RefCell<BTreeMap<&'static str, Vec<f64>>> = RefCell::default(); }
+-fn enabled() -> bool {
++thread_local! {
++    static SAMPLES: RefCell<BTreeMap<&'static str, Vec<f64>>> = RefCell::default();
++    static FRAME: RefCell<BTreeMap<&'static str, f64>> = RefCell::default();
++}
++pub fn enabled() -> bool {
      static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
      *ON.get_or_init(|| std::env::var_os("LOOKING_GLASS_FRAME_PROFILE").is_some())
  }
++/// Whether to wait for the GPU before presenting, so "gpu_wait" shows how long
++/// the GPU needs for the frame. Only while profiling: it removes the overlap
++/// between CPU and GPU work, so frames get somewhat slower.
++pub fn gpu_sync() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        enabled()
++            && std::env::var("LOOKING_GLASS_GPU_SYNC").is_ok_and(|v| v.trim() != "0")
++    })
++}
++fn push(label: &'static str, value: f64) {
++    SAMPLES.with(|s| {
++        let mut s = s.borrow_mut();
++        let v = s.entry(label).or_default();
++        if v.len() < 10000 {
++            v.push(value);
++        }
++    });
++}
++fn add(label: &'static str, value: f64) {
++    FRAME.with(|f| *f.borrow_mut().entry(label).or_default() += value);
++}
 +/// Records the full wall time between consecutive frames as "frame_total",
-+/// including GPU submission and presentation, which "frame_cpu" leaves out.
++/// including GPU submission and presentation, which "frame_cpu" leaves out,
++/// and closes the per-frame totals of the frame that just ended.
 +pub fn tick() {
 +    if !enabled() {
 +        return;
@@ -29,19 +70,167 @@ index 77b3062..6ceb7d6 100644
 +    thread_local! { static LAST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) }; }
 +    let now = Instant::now();
 +    if let Some(previous) = LAST.with(|last| last.replace(Some(now))) {
-+        let ms = (now - previous).as_secs_f64() * 1000.;
-+        SAMPLES.with(|s| {
-+            let mut s = s.borrow_mut();
-+            let v = s.entry("frame_total").or_default();
-+            if v.len() < 10000 {
-+                v.push(ms);
-+            }
-+        });
++        push("frame_total", (now - previous).as_secs_f64() * 1000.);
 +    }
++    let gpu = macroquad::miniquad::frame_stats::take();
++    macroquad::miniquad::frame_stats::enable_timing(true);
++    add("n_draw_calls", gpu.draw_calls as f64);
++    add("n_triangles", (gpu.indices / 3) as f64);
++    add("n_buffer_upload_kb", gpu.buffer_bytes as f64 / 1024.);
++    add("n_texture_upload_kb", gpu.texture_bytes as f64 / 1024.);
++    // Driver time on the CPU, wherever in the frame the batches were flushed.
++    add("driver_upload", gpu.upload_nanos as f64 / 1e6);
++    add("driver_draw", gpu.draw_nanos as f64 / 1e6);
++    FRAME.with(|f| {
++        for (label, value) in f.borrow_mut().iter_mut() {
++            push(label, *value);
++            *value = 0.;
++        }
++    });
 +}
  pub struct Span { label: &'static str, start: Option<Instant> }
  pub fn span(label: &'static str) -> Span { Span { label, start: enabled().then(Instant::now) } }
  impl Span { pub fn cancel(&mut self) { self.start = None; } }
+ impl Drop for Span {
+     fn drop(&mut self) {
+         if let Some(start) = self.start {
+-            let ms = start.elapsed().as_secs_f64() * 1000.;
+-            SAMPLES.with(|s| { let mut s=s.borrow_mut(); let v=s.entry(self.label).or_default(); if v.len()<10000 {v.push(ms);} });
++            push(self.label, start.elapsed().as_secs_f64() * 1000.);
++        }
++    }
++}
++/// Like `span`, but adds to the frame's total for `label` instead of
++/// recording a sample of its own.
++pub struct Part { label: &'static str, start: Option<Instant> }
++pub fn part(label: &'static str) -> Part { Part { label, start: enabled().then(Instant::now) } }
++impl Drop for Part {
++    fn drop(&mut self) {
++        if let Some(start) = self.start {
++            add(self.label, start.elapsed().as_secs_f64() * 1000.);
++        }
++    }
++}
++/// Adds `amount` to the frame's count for `label` (use an `n_` label).
++pub fn count(label: &'static str, amount: usize) {
++    if enabled() {
++        add(label, amount as f64);
++    }
++}
++/// A stopwatch that splits a frame into consecutive phases: each `mark`
++/// charges the time since the previous mark to the named phase.
++pub struct Phases { last: Option<Instant> }
++pub fn phases() -> Phases { Phases { last: enabled().then(Instant::now) } }
++impl Phases {
++    pub fn mark(&mut self, label: &'static str) {
++        if let Some(last) = self.last {
++            let now = Instant::now();
++            add(label, (now - last).as_secs_f64() * 1000.);
++            self.last = Some(now);
+         }
+     }
+ }
+@@ -22,7 +113,15 @@ pub fn report(map: &str) -> anyhow::Result<()> {
+         let mut samples = v.iter().skip(30).copied().collect::<Vec<_>>();
+         samples.sort_by(f64::total_cmp);
+         let n=samples.len();
+-        (*name, serde_json::json!({"samples":n,"median_ms":samples.get(n/2),"p95_ms":samples.get(n*95/100)}))
++        let mean = if n > 0 { samples.iter().sum::<f64>() / n as f64 } else { 0. };
++        let round = |x: f64| (x * 100.).round() / 100.;
++        let (median, p95) = (samples.get(n/2).copied().map(round), samples.get(n*95/100).copied().map(round));
++        let entry = if name.starts_with("n_") {
++            serde_json::json!({"samples":n,"median":median,"p95":p95,"mean":round(mean)})
++        } else {
++            serde_json::json!({"samples":n,"median_ms":median,"p95_ms":p95,"mean_ms":round(mean)})
++        };
++        (*name, entry)
+     }).collect::<BTreeMap<_,_>>());
+     let dir = std::path::PathBuf::from(std::env::var_os("LOOKING_GLASS_FRAME_PROFILE").unwrap());
+     std::fs::create_dir_all(&dir)?;
+diff --git a/src/interaction.rs b/src/interaction.rs
+index 151febe..3b332ee 100644
+--- a/src/interaction.rs
++++ b/src/interaction.rs
+@@ -1047,9 +1047,11 @@ impl Interactions {
+     ) -> Result<()> {
+         let _profile = crate::frame_profile::span("movers");
+         if let Some(d) = &mut self.duchess {
++            let _mv = crate::frame_profile::part("mv_duchess");
+             d.advance(dt, map, world, player)?;
+         }
+         if let Some(p) = &mut self.pandemonium {
++            let _mv = crate::frame_profile::part("mv_pandemonium");
+             let fixed = self
+                 .doors
+                 .iter()
+@@ -1059,6 +1061,7 @@ impl Interactions {
+             p.advance(dt, map, world, player, &fixed)?;
+         }
+         if let Some(p) = &mut self.pool {
++            let _mv = crate::frame_profile::part("mv_pool");
+             let fixed = self
+                 .doors
+                 .iter()
+@@ -1068,6 +1071,7 @@ impl Interactions {
+             p.advance(dt, map, world, player, &fixed)?;
+         }
+         if let Some(f) = &mut self.beyond {
++            let _mv = crate::frame_profile::part("mv_beyond");
+             let fixed = self
+                 .doors
+                 .iter()
+@@ -1085,6 +1089,7 @@ impl Interactions {
+             }
+         }
+         if let Some(f) = &mut self.fortress {
++            let _mv = crate::frame_profile::part("mv_fortress");
+             let fixed = self
+                 .doors
+                 .iter()
+@@ -1108,6 +1113,7 @@ impl Interactions {
+             }
+         }
+         if let Some(village) = &mut self.village {
++            let _mv = crate::frame_profile::part("mv_village");
+             let fixed = self
+                 .doors
+                 .iter()
+@@ -1117,6 +1123,7 @@ impl Interactions {
+             village.advance(dt, map, world, player, &fixed)?;
+         }
+         if let Some(school) = &mut self.school {
++            let _mv = crate::frame_profile::part("mv_school");
+             let fixed = self
+                 .doors
+                 .iter()
+@@ -1127,6 +1134,7 @@ impl Interactions {
+             school.advance(dt, map, world, player, &fixed)?;
+         }
+         if let Some(gym) = &mut self.gym {
++            let _mv = crate::frame_profile::part("mv_gym");
+             let fixed = self
+                 .doors
+                 .iter()
+@@ -1138,6 +1146,7 @@ impl Interactions {
+             gym.advance(clock, map, world, player, &fixed)?;
+         }
+         if let Some(s) = &mut self.school2 {
++            let _mv = crate::frame_profile::part("mv_school2");
+             let fixed = self
+                 .doors
+                 .iter()
+@@ -1147,7 +1156,10 @@ impl Interactions {
+                 .collect::<Vec<_>>();
+             s.advance(dt, map, world, player, &fixed)?;
+         }
+-        self.level_advance(dt, map, world, player)?;
++        {
++            let _mv = crate::frame_profile::part("mv_levels");
++            self.level_advance(dt, map, world, player)?;
++        }
+         if dt > 0. {
+             for slot in &mut self.levels {
+                 if let Some(name) = slot.ctl.take_presentation_event() { self.presentation.event(name); }
 diff --git a/src/preferences.rs b/src/preferences.rs
 index cd3a6b6..a3d11e9 100644
 --- a/src/preferences.rs
@@ -241,7 +430,7 @@ index 4973d0b..e5fbf18 100644
 +    }
  }
 diff --git a/src/viewer.rs b/src/viewer.rs
-index 2a7bd54..917d3df 100644
+index 2a7bd54..1c558f5 100644
 --- a/src/viewer.rs
 +++ b/src/viewer.rs
 @@ -14,7 +14,9 @@ use anyhow::{Context, Result};
@@ -280,11 +469,213 @@ index 2a7bd54..917d3df 100644
  }
  
  use crate::render::Scene;
-@@ -883,6 +897,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -883,7 +897,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
      if crate::ui_probe::enabled() { crate::ui_probe::solo("solo-initial", &game_snapshot!()); }
      loop {
          crate::ui_probe::screen(if paused { "solo-paused" } else { "solo-play" }, &[], "");
 +        crate::frame_profile::tick();
          let mut frame_profile = crate::frame_profile::span("frame_cpu");
++        let mut profile_phases = crate::frame_profile::phases();
          input.update(&preferences, window_focused());
          let overlay_before = menu || inventory_menu || console.open || paused;
+         let context_before = (menu, inventory_menu, console.open, paused);
+@@ -1694,6 +1710,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             }
+             clock.pause();
+         }
++        profile_phases.mark("p01_input_ui");
+         if menu || console_map {
+             clock.pause();
+             let mut chapter_action = None;
+@@ -1871,6 +1888,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                         }
+                     }
+                 }
++                let interactions_part = crate::frame_profile::part("interactions_update");
+                 events.merge(interactions.update(
+                     world_dt,
+                     &scene.map,
+@@ -1879,6 +1897,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                     aim,
+                     use_pressed && owner == UseOwner::World,
+                 )?);
++                drop(interactions_part);
+                 if events.damage > 0. {
+                     stats.damage(events.damage);
+                     hud.announce("Hazard / Sanity lost");
+@@ -1966,6 +1985,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                         control = Controls::default();
+                     }
+                     scene.world.set_weapon_obstacles(alice.ice_targets());
++                    let _physics = crate::frame_profile::part("player_physics");
+                     clock.advance(elapsed as f64, &scene.world, &mut player, control);
+                 }
+                 pos = player.eye();
+@@ -2082,6 +2102,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         } else {
+             clock.pause();
+         }
++        profile_phases.mark("p02_world_update");
+         let story_active = !paused
+             && !menu
+             && !inventory_menu
+@@ -2336,6 +2357,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                 }
+             }
+         }
++        profile_phases.mark("p03_story_scripts");
+         if !paused && !menu && !inventory_menu && !console_input && focused && stats.alive() {
+             environment_clock += world_dt;
+             steam.animate(environment_clock);
+@@ -2473,6 +2495,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             player.knockback(f.impulse);
+             audio.feedback(&f);
+         }
++        profile_phases.mark("p04_particles_combat");
+         npcs.summon(alice.ally_target());
+         npcs.activate_levels(&interactions.levels);
+         npcs.notarget(stats.ignores_alice());
+@@ -2529,6 +2552,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         }
+         let death_animation =
+             !stats.alive() && focused && !paused && !menu && !inventory_menu && !console_input;
++        profile_phases.mark("p05_npcs");
+         let mut targets = if story.busy() {
+             Vec::new()
+         } else {
+@@ -2724,6 +2748,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         if let Some((time, finished)) = rage_scene {
+             alice.rage_scene(time, finished, &player);
+         }
++        profile_phases.mark("p06_alice_weapons_audio");
+         let mut pand_camera = interactions.camera_after(
+             interactions
+                 .duchess
+@@ -2880,6 +2905,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         if let Some(distance) = interactions.levels.iter().find_map(|s| s.ctl.fog_distance()) {
+             scene.atmosphere.distance.w = distance;
+         }
++        profile_phases.mark("p07_camera_audio");
+         clear_background(scene.atmosphere.background());
+         let world_camera = Camera3D {
+             position: camera,
+@@ -2939,6 +2965,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             &scene.atmosphere,
+             fullbright,
+         );
++        profile_phases.mark("p08_scene_prepare");
+         scene.draw(camera, environment_clock, fullbright, false, &transforms);
+         if show_alice && stats.invisible <= 0. {
+             crate::lighting::shadow(&scene.world, player.feet, 22.);
+@@ -3011,6 +3038,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         }
+         crate::lighting::flares(camera, (target - camera).normalize_or_zero());
+         crate::render_fx::finish();
++        profile_phases.mark("p09_world_draw");
+         if !third_person
+             && !pand_cinematic
+             && !flying
+@@ -3024,6 +3052,21 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         if saves_enabled {
+             save_frame.update();
+         }
++        profile_phases.mark("p10_first_person_view");
++        // Profiling only: send the world's batched geometry to the driver here
++        // (set_default_camera would do the same flush) so it can be timed, and
++        // optionally wait for the GPU to finish it.
++        if crate::frame_profile::enabled() {
++            {
++                let _submit = crate::frame_profile::span("gl_submit_world");
++                unsafe { get_internal_gl() }.flush();
++            }
++            if crate::frame_profile::gpu_sync() {
++                let _wait = crate::frame_profile::span("gpu_wait_world");
++                unsafe { macroquad::miniquad::gl::glFinish() };
++            }
++        }
++        profile_phases.mark("p11_world_submit");
+         set_default_camera();
+         if active {
+             use crate::interaction::friendly::{use_owner, UseOwner};
+@@ -3370,6 +3413,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                 }
+             }
+         }
++        profile_phases.mark("p12_hud_saves");
+         if !active { frame_profile.cancel(); }
+         drop(frame_profile);
+         frame += 1;
+@@ -3389,7 +3433,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         if context_before != (menu, inventory_menu, console.open, paused) {
+             input.suppress();
+         }
++        if crate::frame_profile::enabled() {
++            {
++                let _submit = crate::frame_profile::span("gl_submit_hud");
++                unsafe { get_internal_gl() }.flush();
++            }
++            if crate::frame_profile::gpu_sync() {
++                let _wait = crate::frame_profile::span("gpu_wait");
++                unsafe { macroquad::miniquad::gl::glFinish() };
++            }
++        }
++        let present = crate::frame_profile::span("present");
+         next_frame().await;
++        drop(present);
+     }
+     if saves_enabled && played && stats.alive() && options.frames.is_none() && !post_game {
+         if let Err(e) =
+diff --git a/src/village.rs b/src/village.rs
+index 54977a5..abde475 100644
+--- a/src/village.rs
++++ b/src/village.rs
+@@ -428,10 +428,12 @@ impl Village {
+         players: &mut [&mut Player], fixed: &[Collider],
+     ) -> Result<()> {
+         if dt <= 0. { return Ok(()); }
++        crate::frame_profile::count("n_village_objects", self.objects.len());
+         let mut remaining = dt.min(0.1);
+         while remaining > 0.000001 {
+             let step = remaining.min(1. / 120.);
+             remaining -= step;
++            crate::frame_profile::count("n_village_substeps", 1);
+             if self.hatch_open {
+                 self.hatch_time = (self.hatch_time + step).min(1.);
+             }
+@@ -445,8 +447,12 @@ impl Village {
+                     self.objects[i].time += step;
+                     continue;
+                 }
++                crate::frame_profile::count("n_village_moves", 1);
++                let build = crate::frame_profile::part("village_collider_build");
+                 let collider = Collider::model(map, o.model, next.origin, next.rotation(), true)?;
++                drop(build);
+                 let solid = o.solid && !(o.name == "openthis" && self.hatch_open);
++                let dynamic = crate::frame_profile::part("village_set_dynamic");
+                 world.set_dynamic(
+                     fixed
+                         .iter()
+@@ -462,16 +468,21 @@ impl Village {
+                         )
+                         .collect(),
+                 );
+-                if !crate::moving::carry(world, &o.collider, &collider,
++                drop(dynamic);
++                let carry = crate::frame_profile::part("village_carry");
++                let carried = crate::moving::carry(world, &o.collider, &collider,
+                     crate::skeletal::Transform { translation: o.pose.origin, rotation: o.pose.rotation() },
+                     crate::skeletal::Transform { translation: next.origin, rotation: next.rotation() },
+-                    solid, players) { continue; }
++                    solid, players);
++                drop(carry);
++                if !carried { continue; }
+                 let o = &mut self.objects[i];
+                 o.pose = next;
+                 o.collider = collider;
+                 o.time += step;
+             }
+         }
++        let _dynamic = crate::frame_profile::part("village_set_dynamic");
+         world.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+         Ok(())
+     }

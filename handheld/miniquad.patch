@@ -1,6 +1,8 @@
---- a/src/graphics/gl.rs	2006-07-24 06:21:28.000000000 +0500
-+++ b/src/graphics/gl.rs	2026-12-06 03:54:19.277482022 +0400
-@@ -30,6 +30,17 @@
+diff --git a/src/graphics/gl.rs b/src/graphics/gl.rs
+index 44fcfa3..bbe0ceb 100644
+--- a/src/graphics/gl.rs
++++ b/src/graphics/gl.rs
+@@ -30,6 +30,17 @@ struct Buffer {
      // used only as a type argument for glDrawElements and can be
      // 1, 2 or 4
      index_type: Option<u32>,
@@ -18,7 +20,16 @@
  }
  
  #[derive(Debug)]
-@@ -1372,6 +1383,7 @@
+@@ -1040,6 +1051,8 @@ impl RenderingBackend for GlContext {
+         height: i32,
+         source: &[u8],
+     ) {
++        crate::frame_stats::add(&crate::frame_stats::TEXTURE_BYTES, source.len());
++        let _timer = crate::frame_stats::timer(&crate::frame_stats::UPLOAD_NANOS);
+         let t = self.textures.get(texture);
+         t.update_texture_part(self, x_offset, y_offset, width, height, source);
+     }
+@@ -1372,6 +1385,7 @@ impl RenderingBackend for GlContext {
              buffer_type: type_,
              size,
              index_type,
@@ -26,7 +37,14 @@
          };
  
          BufferId(self.buffers.add(buffer))
-@@ -1398,7 +1410,13 @@
+@@ -1393,12 +1407,20 @@ impl RenderingBackend for GlContext {
+         let size = data.size;
+ 
+         assert!(size <= buffer.size);
++        crate::frame_stats::add(&crate::frame_stats::BUFFER_BYTES, size);
++        let _timer = crate::frame_stats::timer(&crate::frame_stats::UPLOAD_NANOS);
+ 
+         let gl_target = gl_buffer_target(&buffer.buffer_type);
          self.cache.store_buffer_binding(gl_target);
          self.cache
              .bind_buffer(gl_target, buffer.gl_buf, buffer.index_type);
@@ -41,3 +59,93 @@
          self.cache.restore_buffer_binding(gl_target);
      }
  
+@@ -1726,6 +1748,12 @@ impl RenderingBackend for GlContext {
+         let pip = &self.pipelines[self.cache.cur_pipeline.unwrap().0];
+         let primitive_type = pip.params.primitive_type.into();
+         let index_type = self.cache.index_type.expect("Unset index buffer type");
++        crate::frame_stats::add(&crate::frame_stats::DRAW_CALLS, 1);
++        crate::frame_stats::add(
++            &crate::frame_stats::INDICES,
++            num_elements.max(0) as usize * num_instances.max(0) as usize,
++        );
++        let _timer = crate::frame_stats::timer(&crate::frame_stats::DRAW_NANOS);
+ 
+         unsafe {
+             glDrawElementsInstanced(
+diff --git a/src/lib.rs b/src/lib.rs
+index 7f396c8..459377a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -26,6 +26,72 @@ mod default_icon;
+ 
+ pub use native::gl;
+ 
++/// Per-frame GPU traffic counters (added for the handheld build's profiler).
++/// They only count; reading them is up to the application.
++pub mod frame_stats {
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    static TIMING: AtomicBool = AtomicBool::new(false);
++    pub(crate) static DRAW_CALLS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static INDICES: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static TEXTURE_BYTES: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static UPLOAD_NANOS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static DRAW_NANOS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) fn add(counter: &AtomicUsize, amount: usize) {
++        counter.fetch_add(amount, Ordering::Relaxed);
++    }
++    /// Also measure how long the driver calls behind uploads and draws take
++    /// on the CPU. Off by default, because reading the clock costs a little.
++    pub fn enable_timing(on: bool) {
++        TIMING.store(on, Ordering::Relaxed);
++    }
++    pub(crate) struct Timer {
++        start: Option<std::time::Instant>,
++        counter: &'static AtomicUsize,
++    }
++    pub(crate) fn timer(counter: &'static AtomicUsize) -> Timer {
++        let start = if TIMING.load(Ordering::Relaxed) {
++            Some(std::time::Instant::now())
++        } else {
++            None
++        };
++        Timer { start, counter }
++    }
++    impl Drop for Timer {
++        fn drop(&mut self) {
++            if let Some(start) = self.start {
++                add(self.counter, start.elapsed().as_nanos() as usize);
++            }
++        }
++    }
++    #[derive(Clone, Copy, Debug, Default)]
++    pub struct FrameStats {
++        /// glDraw* calls issued.
++        pub draw_calls: usize,
++        /// Indices drawn (three per triangle).
++        pub indices: usize,
++        /// Bytes sent to vertex and index buffers.
++        pub buffer_bytes: usize,
++        /// Bytes sent to textures.
++        pub texture_bytes: usize,
++        /// CPU time spent in buffer and texture uploads (needs `enable_timing`).
++        pub upload_nanos: usize,
++        /// CPU time spent in draw calls (needs `enable_timing`).
++        pub draw_nanos: usize,
++    }
++    /// Returns the counts since the previous call and starts counting again.
++    pub fn take() -> FrameStats {
++        FrameStats {
++            draw_calls: DRAW_CALLS.swap(0, Ordering::Relaxed),
++            indices: INDICES.swap(0, Ordering::Relaxed),
++            buffer_bytes: BUFFER_BYTES.swap(0, Ordering::Relaxed),
++            texture_bytes: TEXTURE_BYTES.swap(0, Ordering::Relaxed),
++            upload_nanos: UPLOAD_NANOS.swap(0, Ordering::Relaxed),
++            draw_nanos: DRAW_NANOS.swap(0, Ordering::Relaxed),
++        }
++    }
++}
++
+ #[derive(Clone)]
+ pub(crate) struct ResourceManager<T> {
+     id: usize,

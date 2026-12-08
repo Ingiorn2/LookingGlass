@@ -22,6 +22,9 @@ USE_ZRAM=${USE_ZRAM:-1}
 # quit, and write the engine's timing report to the log.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
+# Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
+# the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
+GPU_SYNC=${GPU_SYNC:-1}
 # ---------------------------------------------------------------------------
 
 # PortMaster preamble
@@ -45,15 +48,12 @@ CONFDIR="$GAMEDIR/conf"
 gptk_filename="lookingglass.gptk"
 
 # Everything the port prints goes to a log next to the game files:
-# log.txt for normal play, log-bench-new.txt / log-bench-old.txt for benchmarks
-# with BUFFER_REALLOC=1 / 0.
+# log.txt for normal play, log-bench.txt for the benchmark.
 LOGFILE="$GAMEDIR/log.txt"
-if [ "$BENCHMARK" = "1" ]; then
-  if [ "$BUFFER_REALLOC" = "0" ]; then LOGFILE="$GAMEDIR/log-bench-old.txt"; else LOGFILE="$GAMEDIR/log-bench-new.txt"; fi
-fi
+[ "$BENCHMARK" = "1" ] && LOGFILE="$GAMEDIR/log-bench.txt"
 > "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM BENCHMARK=$BENCHMARK"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -119,7 +119,7 @@ game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXT
 game_args=(--data "$DATADIR")
 if [ "$BENCHMARK" = "1" ]; then
   rm -rf "$GAMEDIR/profile"
-  game_env+=(LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile")
+  game_env+=(LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile" LOOKING_GLASS_GPU_SYNC="$GPU_SYNC")
   game_args+=(--map gvillage --frames "$BENCH_FRAMES")
   echo "BENCHMARK start $(date +%T): gvillage, $BENCH_FRAMES frames"
 fi
@@ -131,8 +131,11 @@ $weston_dir/westonwrap.sh headless noop kiosk crusty_x11egl \
 
 if [ "$BENCHMARK" = "1" ]; then
   echo "BENCHMARK end $(date +%T)"
-  echo "Engine timing report (milliseconds per frame, median and 95th percentile;"
-  echo "frame_total = whole frame, frame_cpu = engine's own work):"
+  echo "Engine timing report: per frame, median / 95th percentile / mean."
+  echo "Plain names are milliseconds, names starting with n_ are counts."
+  echo "frame_total = whole frame; p01..p12 = the engine's work in order;"
+  echo "gl_submit_* / driver_* = handing geometry to the graphics driver;"
+  echo "gpu_wait* = waiting for the graphics chip; present = showing the frame."
   cat "$GAMEDIR/profile/gvillage.json" 2>/dev/null || echo "(no report written)"
 fi
 
