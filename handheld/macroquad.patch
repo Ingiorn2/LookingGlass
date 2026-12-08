@@ -1,0 +1,24 @@
+diff --git a/src/quad_gl.rs b/src/quad_gl.rs
+index 79c24be..b6e043b 100644
+--- a/src/quad_gl.rs
++++ b/src/quad_gl.rs
+@@ -376,7 +376,9 @@ struct PipelinesStorage {
+ }
+ 
+ impl PipelinesStorage {
+-    const MAX_PIPELINES: usize = 32;
++    // Raised from 32 for the handheld build: its world shader comes in two
++    // versions (with and without cut-out transparency), each its own pipeline.
++    const MAX_PIPELINES: usize = 64;
+     const TRIANGLES_PIPELINE: GlPipeline = GlPipeline(0);
+     const LINES_PIPELINE: GlPipeline = GlPipeline(1);
+     const TRIANGLES_DEPTH_PIPELINE: GlPipeline = GlPipeline(2);
+@@ -408,7 +410,7 @@ impl PipelinesStorage {
+         };
+ 
+         let mut storage = PipelinesStorage {
+-            pipelines: Default::default(),
++            pipelines: std::array::from_fn(|_| None),
+             pipelines_amount: 0,
+         };
+ 

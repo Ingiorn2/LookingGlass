@@ -15,6 +15,11 @@ DRAWCALL_VERTICES=${DRAWCALL_VERTICES:-4096}
 # 1 = the graphics library replaces a buffer's storage on every update instead
 # of patching it in place (avoids driver copies). 0 = original behaviour.
 BUFFER_REALLOC=${BUFFER_REALLOC:-1}
+# 1 = hold the graphics chip at its top clock while the game runs. Its automatic
+# clock control left it at the lowest speed (360 of 816 MHz) even when it was
+# the bottleneck. The usual setting comes back when the game exits (and after
+# any restart). 0 = leave it to the system.
+GPU_BOOST=${GPU_BOOST:-1}
 # 1 = add temporary compressed swap in RAM (zram) while the game runs, if the
 # kernel supports it. It is removed again when the game exits.
 USE_ZRAM=${USE_ZRAM:-1}
@@ -24,12 +29,14 @@ USE_ZRAM=${USE_ZRAM:-1}
 # experiments that only exist in benchmarks (quarter = shade only the middle
 # quarter of the screen, simple_shader = plain world shader, no_transparent =
 # no transparent surfaces or effects; no_discard / no_lights / no_fog = the
-# full world shader without cut-out transparency / dynamic lights / fog).
-# Several can be combined with commas, e.g. "no_lights,no_fog".
+# full world shader without cut-out transparency / dynamic lights / fog;
+# legacy_shader = one world shader for everything, as before the fix; slowgpu =
+# GPU_BOOST off for that run). Several can be combined with commas, e.g.
+# "no_lights,no_fog".
 # The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
-BENCH_VARIANTS=${BENCH_VARIANTS:-"no_discard no_lights no_fog"}
+BENCH_VARIANTS=${BENCH_VARIANTS:-"base slowgpu legacy_shader"}
 # Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
 # the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
 GPU_SYNC=${GPU_SYNC:-1}
@@ -113,6 +120,26 @@ gpufreq=$(ls -d /sys/class/devfreq/* 2>/dev/null | grep -i -E "gpu|mali" | head 
 [ -z "$gpufreq" ] && gpufreq=$(ls -d /sys/class/devfreq/* 2>/dev/null | head -n 1)
 echo "CPU clock control: governor=$(cat $cpufreq/scaling_governor 2>/dev/null) min=$(($(cat $cpufreq/scaling_min_freq 2>/dev/null || echo 0) / 1000))MHz max=$(($(cat $cpufreq/scaling_max_freq 2>/dev/null || echo 0) / 1000))MHz"
 echo "GPU clock control: ${gpufreq:-none} governor=$(cat $gpufreq/governor 2>/dev/null) min=$(($(cat $gpufreq/min_freq 2>/dev/null || echo 0) / 1000000))MHz max=$(($(cat $gpufreq/max_freq 2>/dev/null || echo 0) / 1000000))MHz"
+# GPU_BOOST: raise the GPU's lowest allowed clock to its highest, and put the
+# saved value back afterwards.
+gpu_min_saved=""
+gpu_boost_on() {
+  [ "$GPU_BOOST" = "1" ] && [ -n "$gpufreq" ] && [ -z "$gpu_min_saved" ] || return 0
+  gpu_min_saved=$(cat "$gpufreq/min_freq" 2>/dev/null)
+  [ -n "$gpu_min_saved" ] || return 0
+  if cat "$gpufreq/max_freq" > "$gpufreq/min_freq" 2>/dev/null; then
+    echo "GPU clock held at $(($(cat "$gpufreq/min_freq") / 1000000))MHz while the game runs"
+  else
+    echo "GPU clock could not be raised; leaving it to the system"
+    gpu_min_saved=""
+  fi
+}
+gpu_boost_off() {
+  [ -n "$gpu_min_saved" ] || return 0
+  echo "$gpu_min_saved" > "$gpufreq/min_freq" 2>/dev/null
+  echo "GPU clock back to automatic (lowest allowed $(($(cat "$gpufreq/min_freq" 2>/dev/null || echo 0) / 1000000))MHz)"
+  gpu_min_saved=""
+}
 (
   while true; do
     sleep 2
@@ -153,6 +180,10 @@ if [ "$BENCHMARK" = "1" ]; then
   for variant in $BENCH_VARIANTS; do
     diag=""
     [ "$variant" != "base" ] && diag="$variant"
+    case ",$variant," in
+      *,slowgpu,*) gpu_boost_off ;;
+      *) gpu_boost_on ;;
+    esac
     start_gptokeyb
     echo "BENCHMARK $variant start $(date +%T): gvillage, $BENCH_FRAMES frames"
     # BENCH_DT: every frame advances the game by 0.05 s, so all variants show
@@ -173,8 +204,10 @@ if [ "$BENCHMARK" = "1" ]; then
     echo
   done
 else
+  gpu_boost_on
   run_game "${game_env[@]}" "$GAMEDIR/looking-glass" "${game_args[@]}"
 fi
+gpu_boost_off
 
 kill "$mem_logger" 2>/dev/null
 echo "Kernel messages about memory (empty = no out-of-memory kill):"

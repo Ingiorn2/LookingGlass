@@ -346,7 +346,7 @@ index cd3a6b6..a3d11e9 100644
              invert_mouse: false,
              camera_distance: 132.,
 diff --git a/src/render.rs b/src/render.rs
-index 2b5445b..c85f611 100644
+index 2b5445b..059143b 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -28,6 +28,30 @@ pub use water_check::check as check_water;
@@ -427,16 +427,63 @@ index 2b5445b..c85f611 100644
  struct Layer {
      spec: Stage,
      textures: Vec<Texture2D>,
-@@ -303,7 +367,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+@@ -298,12 +362,34 @@ thread_local! {
+     static WORLD_MATERIALS: RefCell<BTreeMap<usize, Weak<Material>>> = RefCell::default();
+ }
+ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
++    world_material_variant(index, true)
++}
++/// Whether layers without cut-out transparency use a copy of the world shader
++/// that has no `discard`. A shader that may discard pixels keeps the GPU from
++/// rejecting hidden pixels early (it must shade them, then test depth), which
++/// on the Mali handhelds more than doubled the time to draw the world.
++/// LOOKING_GLASS_SOLID_SHADER=0 (or the benchmark experiment "legacy_shader")
++/// keeps one shader for everything, as before.
++fn solid_shaders() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("LOOKING_GLASS_SOLID_SHADER").map_or(true, |v| v.trim() != "0")
++    }) && !crate::frame_profile::diag("legacy_shader")
++}
++/// `cutouts: false` builds the variant without `discard`, for layers with no
++/// alpha test and no dissolve or ghost effect.
++fn world_material_variant(index: usize, cutouts: bool) -> Result<Rc<Material>> {
++    let key = index * 2 + usize::from(!cutouts);
+     WORLD_MATERIALS.with(|cache| {
+-        if let Some(material) = cache.borrow().get(&index).and_then(Weak::upgrade) {
++        if let Some(material) = cache.borrow().get(&key).and_then(Weak::upgrade) {
              return Ok(material);
          }
          let _stage = crate::frame_profile::load_stage("world_pipeline_create");
 -        let fragment = crate::lighting::fragment(&crate::environment::fragment(FRAGMENT));
-+        let fragment = crate::lighting::fragment(&crate::environment::fragment(&diagnostic_fragment()));
++        let mut source = diagnostic_fragment();
++        if !cutouts {
++            source = source.replace("discard;", "{}");
++        }
++        let fragment = crate::lighting::fragment(&crate::environment::fragment(&source));
          let mut uniforms = vec![
              UniformDesc::new("AtlasGrid", UniformType::Float2),
              UniformDesc::new("Fullbright", UniformType::Float1),
-@@ -1175,8 +1239,9 @@ impl Scene {
+@@ -341,7 +427,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+             )
+             .map_err(|e| anyhow::anyhow!("World shader: {e:?}"))?,
+         );
+-        cache.borrow_mut().insert(index, Rc::downgrade(&material));
++        cache.borrow_mut().insert(key, Rc::downgrade(&material));
+         Ok(material)
+     })
+ }
+@@ -639,7 +725,8 @@ fn draw_batch(
+     }
+     let mut queued = Vec::new();
+     for layer in &batch.layers {
+-        let material = &materials[layer.material];
++        let solid = layer.spec.alpha_test == 0 && materials.len() >= BLEND_COUNT * 4;
++        let material = &materials[layer.material + if solid { BLEND_COUNT * 2 } else { 0 }];
+         for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
+             let mut n = batch.normals[j];
+             for deform in &batch.deforms {
+@@ -1175,8 +1262,9 @@ impl Scene {
                      .copied()
                      .filter(|_| !separate)
                      .filter(|&i| {
@@ -448,7 +495,30 @@ index 2b5445b..c85f611 100644
                      });
                  let bi = if let Some(i) = existing {
                      i
-@@ -1481,6 +1546,15 @@ impl Scene {
+@@ -1474,6 +1562,22 @@ impl Scene {
+                 },
+             );
+         }
++        if solid_shaders() {
++            // Slots 2*BLEND_COUNT.. hold the same pipelines without `discard`;
++            // only slots that a layer without alpha test uses get their own.
++            for i in 0..BLEND_COUNT * 2 {
++                let solid = batches.iter().chain(&sky_props).any(|b| {
++                    b.layers
++                        .iter()
++                        .any(|l| l.material == i && l.spec.alpha_test == 0)
++                });
++                materials.push(if solid {
++                    world_material_variant(i, false)?
++                } else {
++                    materials[i].clone()
++                });
++            }
++        }
+         let mut bound_materials = Vec::new();
+         for material in &materials {
+             if !bound_materials.iter().any(|m| Rc::ptr_eq(m, material)) {
+@@ -1481,6 +1585,15 @@ impl Scene {
              }
          }
          println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
