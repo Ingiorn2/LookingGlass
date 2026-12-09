@@ -43,10 +43,15 @@ FAST_MOVERS=${FAST_MOVERS:-1}
 # says which track played); 0 = silence; or a .mp3 / .mus path inside the game
 # data, for example sound/music/gvillage.mus.
 MENU_MUSIC=${MENU_MUSIC:-auto}
-# 1 = thunder now and then in the main menu (the original's sound/ui/thunder
-# files; the original program decides when they play, so the timing here is
-# only close to it). 0 = no thunder.
-MENU_THUNDER=${MENU_THUNDER:-1}
+# Sky of the second level (Fortress of Doors). original = black void and the
+# black far-plane fog of the airship flight, as in the original game;
+# remaster = Looking Glass's own swirling sky in the void, no flight fog.
+FORTRESS_SKY=${FORTRESS_SKY:-original}
+# How Alice walks. original = as in the original game: she keeps facing where
+# the camera aims, her legs turn toward the direction of travel (up to 65
+# degrees) and she walks or runs backwards when you pull back;
+# free = Looking Glass's own style, she turns her whole body to where she goes.
+WALK_STYLE=${WALK_STYLE:-original}
 # 1 = during normal play, write a "PERF" line to log.txt every 2 seconds:
 # frames per second and where the frame time went (README explains the
 # fields). Costs very little speed. 0 = off.
@@ -101,7 +106,7 @@ LOGFILE="$GAMEDIR/log.txt"
 [ "$BENCHMARK" = "1" ] && LOGFILE="$GAMEDIR/log-bench.txt"
 > "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE FAST_MOVERS=$FAST_MOVERS MENU_THUNDER=$MENU_THUNDER PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE FAST_MOVERS=$FAST_MOVERS FORTRESS_SKY=$FORTRESS_SKY WALK_STYLE=$WALK_STYLE PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -229,7 +234,7 @@ start_gptokeyb
 game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXTURE_MAX"
   LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" MINIQUAD_BUFFER_REALLOC="$BUFFER_REALLOC"
   LOOKING_GLASS_LINUX_PAD=0 LOOKING_GLASS_RUN_TOGGLE="$RUN_TOGGLE"
-  LOOKING_GLASS_MENU_MUSIC="$MENU_MUSIC" LOOKING_GLASS_MENU_THUNDER="$MENU_THUNDER"
+  LOOKING_GLASS_MENU_MUSIC="$MENU_MUSIC" LOOKING_GLASS_FORTRESS_SKY="$FORTRESS_SKY" LOOKING_GLASS_WALK_STYLE="$WALK_STYLE"
   LOOKING_GLASS_HINT_SCALE="$HINT_SCALE"
   LOOKING_GLASS_CACHED_SHAPES="$FAST_MOVERS")
 [ "$LOOK_CURVE" != "1" ] && game_env+=(LOOKING_GLASS_STICK_LOOK="437.5,$LOOK_CURVE")

@@ -12,11 +12,147 @@ index 19aec99..828d816 100644
  getrandom = "=0.3.4"
  # Already present through ZIP; use the same pinned codec for bounded co-op state.
  flate2 = { version = "=1.1.10", default-features = false, features = ["rust_backend"] }
+diff --git a/src/acting.rs b/src/acting.rs
+index d91a618..62d8ab9 100644
+--- a/src/acting.rs
++++ b/src/acting.rs
+@@ -23,7 +23,7 @@ pub const IDLE_FAMILIES: [&str; 11] = [
+     "idle_base_01_play",
+     "idle_base_01_play",
+ ];
+-const EXTRA: [&str; 10] = [
++const EXTRA: [&str; 12] = [
+     "ready_2_base01",
+     "idle_base_01",
+     "talk_01",
+@@ -34,6 +34,9 @@ const EXTRA: [&str; 10] = [
+     "talk_gnomes_02",
+     "talk_gnomes_03",
+     "pain_front",
++    // Handheld: SMALL_PAIN in global/alice_torso.st.
++    "pain_left",
++    "pain_right",
+ ];
+ 
+ type Commands = crate::animation_events::Model;
+@@ -64,6 +67,11 @@ pub struct Acting {
+     dialogue: Option<String>,
+     health: Option<f32>,
+     hurt: bool,
++    /// Handheld: the SMALL_PAIN gesture for the latest hit's direction.
++    pain: &'static str,
++    /// Handheld: seconds since the last pain gesture began; the original
++    /// PAIN state sets "nextpaintime 2.5".
++    since_pain: f32,
+ }
+ #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+ pub struct State {
+@@ -124,6 +132,8 @@ impl Acting {
+             dialogue: None,
+             health: None,
+             hurt: false,
++            pain: "pain_front",
++            since_pain: f32::INFINITY,
+         })
+     }
+     pub fn restore(&mut self, state: &State) -> Result<()> {
+@@ -154,6 +164,22 @@ impl Acting {
+         self.dialogue = None;
+         self.cues.clear();
+     }
++    /// Handheld: SMALL_PAIN picks its gesture by PAIN_DIRECTION, relative
++    /// to where Alice faces: Front and Rear "pain_front", Left
++    /// "pain_right", Right "pain_left".
++    pub fn hit_from(&mut self, direction: Vec3, facing: f32) {
++        let angle = (direction.y.atan2(direction.x) - facing + std::f32::consts::PI)
++            .rem_euclid(std::f32::consts::TAU)
++            - std::f32::consts::PI;
++        let quarter = std::f32::consts::FRAC_PI_4;
++        self.pain = if angle > quarter && angle < 3. * quarter {
++            "pain_right"
++        } else if angle < -quarter && angle > -3. * quarter {
++            "pain_left"
++        } else {
++            "pain_front"
++        };
++    }
+     pub fn health(&mut self, health: f32) {
+         if self.health.is_some_and(|old| health > 0. && health < old) {
+             self.hurt = true;
+@@ -196,18 +222,23 @@ impl Acting {
+             self.hurt = false;
+             return;
+         }
++        self.since_pain += dt;
+         if self.hurt {
+             self.hurt = false;
+             self.state.idle = 0.;
+             // Continuous hazards must allow the reaction to finish, rather than
+             // restarting frame zero (and its voice command) every damage tick.
+-            if self
+-                .state
+-                .current
+-                .as_ref()
+-                .is_none_or(|p| p.clip != "pain_front")
++            let pain = std::mem::replace(&mut self.pain, "pain_front");
++            if self.since_pain >= 2.5
++                && self
++                    .state
++                    .current
++                    .as_ref()
++                    .is_none_or(|p| !p.clip.starts_with("pain_"))
++                && self.clips.contains_key(pain)
+             {
+-                self.start("pain_front".into());
++                self.since_pain = 0.;
++                self.start(pain.into());
+             }
+         } else if let Some(name) = self.dialogue.clone().filter(|_| idle) {
+             self.state.idle = 0.;
+@@ -225,7 +256,7 @@ impl Acting {
+                 .state
+                 .current
+                 .as_ref()
+-                .is_none_or(|p| p.clip != "pain_front")
++                .is_none_or(|p| !p.clip.starts_with("pain_"))
+             {
+                 self.state.current = None;
+             }
+@@ -395,6 +426,20 @@ pub fn check(assets: &mut Assets) -> Result<()> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn small_pain_follows_the_hit_direction_like_the_original() {
++        let mut a = acting();
++        a.hit_from(Vec3::X, 0.);
++        assert_eq!(a.pain, "pain_front");
++        a.hit_from(-Vec3::X, 0.);
++        assert_eq!(a.pain, "pain_front");
++        a.hit_from(Vec3::Y, 0.);
++        assert_eq!(a.pain, "pain_right");
++        a.hit_from(-Vec3::Y, 0.);
++        assert_eq!(a.pain, "pain_left");
++        a.hit_from(Vec3::X, std::f32::consts::FRAC_PI_2);
++        assert_eq!(a.pain, "pain_left");
++    }
+     fn acting() -> Acting {
+         let clips = [
+             "idle_base_01",
+@@ -428,7 +473,7 @@ mod tests {
+             )
+         })
+         .collect();
+-        Acting { clips, commands: Commands::parse("animations { mallet_idle1 test.ska { server { 2 hideweapon 1 2 attachmodel toy.tik tag_hand } } }").unwrap(), props: BTreeMap::new(), sounds: Sounds::default(), cues: vec![], state: State::default(), dialogue: None, health: None, hurt: false }
++        Acting { clips, commands: Commands::parse("animations { mallet_idle1 test.ska { server { 2 hideweapon 1 2 attachmodel toy.tik tag_hand } } }").unwrap(), props: BTreeMap::new(), sounds: Sounds::default(), cues: vec![], state: State::default(), dialogue: None, health: None, hurt: false, pain: "pain_front", since_pain: f32::INFINITY }
+     }
+     #[test]
+     fn fidgets_pause_restore_and_cancel_on_attack_movement_or_equipment_change() {
 diff --git a/src/audio.rs b/src/audio.rs
-index 6f81a0b..701940a 100644
+index 6f81a0b..20c7dbd 100644
 --- a/src/audio.rs
 +++ b/src/audio.rs
-@@ -376,6 +376,109 @@ fn add_map_speaker(speakers: &mut Vec<Speaker>, speaker: Speaker, relocated: boo
+@@ -376,6 +376,84 @@ fn add_map_speaker(speakers: &mut Vec<Speaker>, speaker: Speaker, relocated: boo
          speakers.push(speaker);
      }
  }
@@ -47,31 +183,6 @@ index 6f81a0b..701940a 100644
 +        .map(|(p, v)| (p, v, "sound/music/intro.mus, the soundtrack of no map")))
 +}
 +const FRONT_SOUNDTRACK: &str = "sound/music/intro.mus";
-+/// Thunder the original program plays over the main menu; no data file names
-+/// these sounds, so their timing here is an approximation.
-+const MENU_THUNDER: [&str; 3] = [
-+    "sound/ui/thunder_1.wav",
-+    "sound/ui/thunder_2.wav",
-+    "sound/ui/thunder_3.wav",
-+];
-+fn menu_thunder_enabled() -> bool {
-+    std::env::var("LOOKING_GLASS_MENU_THUNDER")
-+        .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "none"))
-+}
-+/// Seconds until the next menu thunderclap: 8 to 20, from a small
-+/// pseudo-random sequence.
-+fn thunder_delay(seed: &mut u64) -> f32 {
-+    *seed ^= *seed << 13;
-+    *seed ^= *seed >> 7;
-+    *seed ^= *seed << 17;
-+    8. + (*seed % 12_000) as f32 / 1000.
-+}
-+struct Thunder {
-+    sounds: Vec<Arc<[u8]>>,
-+    seed: u64,
-+    next: std::time::Instant,
-+    playing: Vec<Sink>,
-+}
 +/// Music the original menu file may start when it opens: .mp3 or .mus files,
 +/// a "soundtrack <name>" command, or .wav files under sound/music/ (menu
 +/// clicks and hovers live elsewhere). Lines that mention music go to the log.
@@ -126,7 +237,7 @@ index 6f81a0b..701940a 100644
  fn level_spec(assets: &mut Assets, name: &str, map: &Bsp) -> Result<LevelAudio> {
      let mut level = LevelAudio::default();
      // tower3 explicitly reuses hedge1 in the authored map soundtrack command.
-@@ -634,6 +737,12 @@ pub struct Audio {
+@@ -634,6 +712,11 @@ pub struct Audio {
      playback: Option<Playback>,
      voice: Option<Sink>,
      music: Option<(Sink, Music)>,
@@ -135,51 +246,29 @@ index 6f81a0b..701940a 100644
 +    front: Option<Sink>,
 +    /// The front-end track's own volume (its soundtrack cue's "volume").
 +    front_gain: f32,
-+    thunder: Option<Thunder>,
      emitters: Vec<Emitter>,
      effects: Vec<Effect>,
      pending: Vec<Request>,
-@@ -688,6 +797,9 @@ impl Audio {
+@@ -688,6 +771,8 @@ impl Audio {
              playback,
              voice: None,
              music: None,
 +            front: None,
 +            front_gain: 1.,
-+            thunder: None,
              emitters: Vec::new(),
              effects: Vec::new(),
              pending: Vec::new(),
-@@ -870,6 +982,29 @@ impl Audio {
+@@ -870,6 +955,9 @@ impl Audio {
          self.fade_elapsed += dt;
          self.reaction_gate.tick(dt);
          let master = if self.settings.muted { 0. } else { 1. };
 +        if let Some(sink) = &self.front {
 +            sink.set_volume(master * self.settings.music * self.front_gain);
 +        }
-+        if let Some(thunder) = &mut self.thunder {
-+            thunder.playing.retain(|sink| !sink.empty());
-+            let now = std::time::Instant::now();
-+            if now >= thunder.next && !thunder.sounds.is_empty() {
-+                let pick = (thunder.seed % thunder.sounds.len() as u64) as usize;
-+                let delay = thunder_delay(&mut thunder.seed);
-+                thunder.next = now + Duration::from_secs_f32(delay);
-+                if let Some(playback) = &self.playback {
-+                    let sink = playback.sink();
-+                    sink.set_volume(master * self.settings.effects);
-+                    match Decoder::new(Cursor::new(thunder.sounds[pick].clone())) {
-+                        Ok(clip) => {
-+                            sink.append(clip);
-+                            thunder.playing.push(sink);
-+                        }
-+                        Err(e) => eprintln!("Menu thunder unavailable: {e:#}"),
-+                    }
-+                }
-+            }
-+        }
          if let Some((sink, music)) = &self.music {
              set_paused(sink, paused);
              let fade = if music.fade > 0. {
-@@ -1102,7 +1237,26 @@ impl Audio {
+@@ -1102,7 +1190,26 @@ impl Audio {
              if !self.world_clips.contains_key(&request.path)
                  && !self.missing.contains(&request.path)
              {
@@ -207,60 +296,25 @@ index 6f81a0b..701940a 100644
                      Ok(clip) => {
                          if self.cache_samples + clip.samples.len() > 32_000_000 {
                              self.resolved += u64::from(self.play_clip(clip, &request));
-@@ -1353,6 +1507,85 @@ impl Audio {
+@@ -1353,6 +1460,50 @@ impl Audio {
          self.music = Some((sink, cue));
          Ok(())
      }
-+    /// Starts (`on`) or stops the front-end main menu's music and thunder.
++    /// Starts (`on`) or stops the front-end main menu's music. The original
++    /// track already has its thunder mixed in, so nothing else plays.
 +    /// The track is LOOKING_GLASS_MENU_MUSIC: "auto" (default) takes the one
 +    /// the original ui/main.urc names, else the soundtrack of no map
 +    /// (intro.mus); "0" means none; any other value is a .mp3 or .mus path
-+    /// inside the game data. LOOKING_GLASS_MENU_THUNDER=0 turns the thunder
-+    /// off.
++    /// inside the game data.
 +    pub fn front_music(&mut self, assets: &mut Assets, on: bool) {
 +        if !on {
 +            if let Some(sink) = self.front.take() {
 +                sink.stop();
 +            }
-+            // Let a thunderclap that is already sounding fade out by itself.
-+            if let Some(thunder) = self.thunder.take() {
-+                for sink in thunder.playing {
-+                    sink.detach();
-+                }
-+            }
 +            return;
 +        }
-+        if self.front.is_some() || self.thunder.is_some() || self.playback.is_none() {
++        if self.front.is_some() || self.playback.is_none() {
 +            return;
-+        }
-+        if menu_thunder_enabled() {
-+            let sounds = MENU_THUNDER
-+                .iter()
-+                .filter_map(|&path| {
-+                    if assets.contains(path) {
-+                        assets.read(path).ok()
-+                    } else {
-+                        None
-+                    }
-+                })
-+                .map(Arc::from)
-+                .collect::<Vec<Arc<[u8]>>>();
-+            if sounds.is_empty() {
-+                println!("Menu thunder: no thunder sounds in the game data");
-+            } else {
-+                println!("Menu thunder: {} sounds, one every 8-20 s", sounds.len());
-+                let mut seed = std::time::SystemTime::now()
-+                    .duration_since(std::time::UNIX_EPOCH)
-+                    .map_or(0x9e37_79b9, |d| d.as_nanos() as u64)
-+                    | 1;
-+                let first = 2. + thunder_delay(&mut seed) / 4.;
-+                self.thunder = Some(Thunder {
-+                    sounds,
-+                    seed,
-+                    next: std::time::Instant::now() + Duration::from_secs_f32(first),
-+                    playing: Vec::new(),
-+                });
-+            }
 +        }
 +        let track = match front_track(assets) {
 +            Ok(Some(track)) => track,
@@ -293,22 +347,8 @@ index 6f81a0b..701940a 100644
      pub fn stop_voice(&mut self) {
          if let Some(sink) = self.voice.take() {
              sink.stop();
-@@ -1835,6 +2068,13 @@ pub fn test_output(assets: &mut Assets, name: &str) -> Result<()> {
- mod tests {
-     use super::*;
-     #[test]
-+    fn menu_thunder_waits_eight_to_twenty_seconds() {
-+        let mut seed = 0x1234_5678_9abc_def1;
-+        let delays: Vec<f32> = (0..2000).map(|_| thunder_delay(&mut seed)).collect();
-+        assert!(delays.iter().all(|d| (8.0..20.0).contains(d)));
-+        assert!(delays.iter().any(|d| *d < 10.) && delays.iter().any(|d| *d > 18.));
-+    }
-+    #[test]
-     fn changing_listener_clears_personal_reactions_without_stopping_shared_audio() {
-         let mut audio = Audio::new(true, None);
-         let (voice, _voice_output) = Sink::new_idle();
 diff --git a/src/character.rs b/src/character.rs
-index ac32659..fb1bb7d 100644
+index ac32659..acd8ab2 100644
 --- a/src/character.rs
 +++ b/src/character.rs
 @@ -15,7 +15,7 @@ use macroquad::{
@@ -316,23 +356,92 @@ index ac32659..fb1bb7d 100644
  use std::collections::BTreeMap;
  
 -pub(crate) const CLIPS: [&str; 32] = [
-+pub(crate) const CLIPS: [&str; 33] = [
++pub(crate) const CLIPS: [&str; 38] = [
      "idle_base_01",
      "walk_nowep",
      "run_nowep",
-@@ -48,7 +48,11 @@ pub(crate) const CLIPS: [&str; 32] = [
+@@ -48,7 +48,80 @@ pub(crate) const CLIPS: [&str; 32] = [
      "ledge_pullup",
      "rope_climb_up_left",
      "rope_climb_down_right",
 +    // Riding steam: the original THERMAL state (alice_legs.st).
 +    "float",
++    // Handheld: WALK_BACKWARD and RUN_BACKWARD (alice_legs.st).
++    "walk_back_smallwep",
++    "walk_back_bigwep",
++    "run_back_nowep",
++    "run_back_smallwep",
++    "run_back_bigwep",
  ];
++/// Handheld: LOOKING_GLASS_WALK_STYLE=free keeps Looking Glass's own
++/// movement (Alice turns to run wherever she goes). Anything else (the
++/// default) is the original: she faces where the player looks, turns at most
++/// 65 degrees toward her movement and back-pedals when moving backward.
++pub(crate) fn original_walk() -> bool {
++    static ORIGINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ORIGINAL.get_or_init(|| {
++        !std::env::var("LOOKING_GLASS_WALK_STYLE")
++            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("free"))
++    })
++}
++/// Original leg yaw (fgame Player angles update): g_legclampangle 65,
++/// g_legtolerance 40, g_legswingspeed 200.
++const LEG_CLAMP: f32 = 65. * std::f32::consts::PI / 180.;
++const LEG_TOLERANCE: f32 = 40. * std::f32::consts::PI / 180.;
++const LEG_SWING: f32 = 200. * std::f32::consts::PI / 180.;
++fn wrap_angle(a: f32) -> f32 {
++    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
++}
++/// Where the original turns the model, whether it counts as moving, and
++/// whether the input is backward (forwardmove < 0). On the ground and above
++/// 32 units/s the model turns from the view toward the motion; backward
++/// motion is measured from straight back; the turn is clamped to 65 degrees.
++fn legs_target(view: f32, velocity: Vec2, wish: Vec2, grounded: bool) -> (f32, bool, bool) {
++    let forward = wish.dot(Vec2::from_angle(view));
++    let backward = forward < -0.05;
++    let moving = grounded && wish.length_squared() > 0.0025 && velocity.length() > 32.;
++    if !moving {
++        return (view, false, backward);
++    }
++    let mut offset = wrap_angle(velocity.y.atan2(velocity.x) - view);
++    if backward && offset.abs() > std::f32::consts::FRAC_PI_2 {
++        offset = wrap_angle(offset - std::f32::consts::PI);
++    }
++    (view + offset.clamp(-LEG_CLAMP, LEG_CLAMP), true, backward)
++}
++/// The original swings the legs toward their target: while standing only
++/// after they are more than 40 degrees off, then at half, full or double
++/// speed by how far off they are, until aligned. Moving keeps them turning,
++/// three times faster.
++fn legs_turn(facing: f32, target: f32, moving: bool, turning: bool, dt: f32) -> (f32, bool) {
++    let difference = wrap_angle(target - facing);
++    let turning = turning || moving || difference.abs() > LEG_TOLERANCE;
++    if !turning {
++        return (facing, false);
++    }
++    let pace = if difference.abs() < LEG_TOLERANCE * 0.5 {
++        0.5
++    } else if difference.abs() < LEG_TOLERANCE {
++        1.
++    } else {
++        2.
++    };
++    let step = LEG_SWING * pace * if moving { 3. } else { 1. } * dt;
++    if step >= difference.abs() {
++        (wrap_angle(target).rem_euclid(std::f32::consts::TAU), false)
++    } else {
++        (
++            (facing + step * difference.signum()).rem_euclid(std::f32::consts::TAU),
++            true,
++        )
++    }
++}
 +/// Index of "float" in `CLIPS`.
 +const FLOAT_CLIP: usize = 32;
  
  fn rope_pair(index: usize) -> Option<usize> {
      match index {
-@@ -102,6 +106,7 @@ enum Motion {
+@@ -102,6 +175,7 @@ enum Motion {
      Airship,
      Hang,
      PullUp,
@@ -340,7 +449,7 @@ index ac32659..fb1bb7d 100644
  }
  impl Motion {
      fn index(self) -> usize {
-@@ -120,6 +125,7 @@ impl Motion {
+@@ -120,6 +194,7 @@ impl Motion {
                  | Self::Cart
                  | Self::Airship
                  | Self::Hang
@@ -348,7 +457,24 @@ index ac32659..fb1bb7d 100644
          )
      }
  }
-@@ -297,6 +303,11 @@ impl Animator {
+@@ -163,6 +238,8 @@ struct Animator {
+     landings: u64,
+     large: bool,
+     unarmed: bool,
++    /// Handheld: walking or running backward plays the back-pedal clips.
++    backward: bool,
+     offset: f32,
+     previous_offset: f32,
+ }
+@@ -222,6 +299,7 @@ impl Animator {
+             landings: 0,
+             large: false,
+             unarmed: false,
++            backward: false,
+             offset: 0.,
+             previous_offset: 0.,
+         }
+@@ -297,6 +375,11 @@ impl Animator {
              } else {
                  Motion::Tread
              }
@@ -360,7 +486,7 @@ index ac32659..fb1bb7d 100644
          } else if !player.grounded {
              if jump
                  || (self.motion == Motion::Takeoff && self.time < self.clips[3].duration() - 0.05)
-@@ -348,6 +359,7 @@ impl Animator {
+@@ -348,6 +431,7 @@ impl Animator {
              },
              Motion::Cart => 20,
              Motion::Airship => 21,
@@ -368,7 +494,139 @@ index ac32659..fb1bb7d 100644
              Motion::Swim => 11,
              Motion::Tread => {
                  if self.unarmed {
-@@ -2940,6 +2952,29 @@ mod tests {
+@@ -374,6 +458,23 @@ impl Animator {
+                     6
+                 }
+             }
++            // WALK_BACKWARD has no unarmed clip: walk_back_smallwep is its default.
++            Motion::Walk if self.backward => {
++                if self.large {
++                    34
++                } else {
++                    33
++                }
++            }
++            Motion::Run if self.backward => {
++                if self.unarmed {
++                    35
++                } else if self.large {
++                    37
++                } else {
++                    36
++                }
++            }
+             Motion::Walk => {
+                 if self.unarmed {
+                     1
+@@ -559,6 +660,8 @@ pub struct Character {
+     material: SkinMaterial,
+     scale: f32,
+     facing: f32,
++    /// Handheld: the original legs are mid-swing toward their target yaw.
++    legs_turning: bool,
+     actions: Actions,
+     visuals: Visuals,
+     upper: Vec<bool>,
+@@ -743,6 +846,7 @@ impl Character {
+             material,
+             scale: def.scale,
+             facing: 0.,
++            legs_turning: false,
+             actions,
+             visuals,
+             upper,
+@@ -853,6 +957,21 @@ impl Character {
+         }
+         self.animator.large = [4, 7, 8].contains(&weapon.selected);
+         self.animator.unarmed = weapon.selected == crate::weapons::UNARMED;
++        let legs = (original_walk()
++            && !player.swimming
++            && !player.climbing()
++            && player.script_motion == 0
++            && player.ledge.is_none()
++            && weapon.aim.truncate().length_squared() > 1e-6)
++            .then(|| {
++                legs_target(
++                    weapon.aim.y.atan2(weapon.aim.x),
++                    player.velocity.truncate(),
++                    player.wish,
++                    player.grounded,
++                )
++            });
++        self.animator.backward = legs.is_some_and(|(_, _, backward)| backward);
+         self.animator.update(
+             if self.visuals.ice_locked() { 0. } else { dt },
+             player,
+@@ -910,6 +1029,10 @@ impl Character {
+         } else if dt > 0. && attack_aim.is_some() {
+             let aim = attack_aim.unwrap();
+             self.facing = aim.y.atan2(aim.x);
++            self.legs_turning = false;
++        } else if let Some((target, moving, _)) = legs.filter(|_| dt > 0.) {
++            (self.facing, self.legs_turning) =
++                legs_turn(self.facing, target, moving, self.legs_turning, dt);
+         } else if dt > 0. && player.velocity.truncate().length() > 12. {
+             let target = player.velocity.y.atan2(player.velocity.x);
+             let difference = (target - self.facing + std::f32::consts::PI)
+@@ -943,6 +1066,9 @@ impl Character {
+         );
+         self.weapon_notice = events.notice;
+         let idle = self.animator.motion == Motion::Idle;
++        if let Some(from) = player.hit_from {
++            self.acting.hit_from(from, self.facing);
++        }
+         self.acting.update(
+             dt,
+             idle,
+@@ -1084,6 +1210,10 @@ impl Character {
+             && self.animator.motion != Motion::Death
+             && (selected != 6 || self.visuals.dice.ready())
+     }
++    /// Handheld: how many shots Alice has fired, for the aim marker's fade.
++    pub fn shots(&self) -> u64 {
++        self.visuals.shots
++    }
+     pub fn summon_target(&self) -> Option<crate::combat::Target> {
+         self.visuals.dice.target()
+     }
+@@ -2696,6 +2826,36 @@ pub async fn render_presentation(assets: &mut Assets) -> Result<()> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[test]
++    fn original_legs_turn_at_most_65_degrees_and_back_pedal() {
++        use std::f32::consts::FRAC_PI_2;
++        let deg = |d: f32| d.to_radians();
++        // Straight ahead: face the view.
++        let (t, moving, back) = legs_target(0., vec2(300., 0.), vec2(1., 0.), true);
++        assert!(moving && !back && t.abs() < 1e-5);
++        // Strafing right: turn toward it, clamped to 65 degrees.
++        let (t, _, back) = legs_target(0., vec2(0., -300.), vec2(0., -1.), true);
++        assert!(!back && (t + deg(65.)).abs() < 1e-5);
++        // Straight back: keep facing the view and back-pedal.
++        let (t, _, back) = legs_target(0., vec2(-300., 0.), vec2(-1., 0.), true);
++        assert!(back && t.abs() < 1e-4);
++        // Back and to the left: measured from straight back, so turn right 45.
++        let (t, _, back) = legs_target(
++            0.,
++            Vec2::from_angle(deg(135.)) * 300.,
++            Vec2::from_angle(deg(135.)),
++            true,
++        );
++        assert!(back && (t + deg(45.)).abs() < 1e-4);
++        // In the air or slow: face the view.
++        assert_eq!(legs_target(FRAC_PI_2, vec2(0., -300.), vec2(0., -1.), false).0, FRAC_PI_2);
++        // Standing: a 30-degree camera turn leaves the legs; 50 degrees turns them.
++        assert_eq!(legs_turn(0., deg(30.), false, false, 0.1), (0., false));
++        let (f, turning) = legs_turn(0., deg(50.), false, false, 0.1);
++        assert!(turning && (f - deg(40.)).abs() < 1e-4);
++        let (f, turning) = legs_turn(f, deg(50.), false, turning, 1.);
++        assert!(!turning && (f - deg(50.)).abs() < 1e-4);
++    }
+     use crate::skeletal::Frame;
+     fn animator() -> Animator {
+         Animator::new(
+@@ -2940,6 +3100,29 @@ mod tests {
          assert_eq!(a.motion, Motion::Idle);
      }
      #[test]
@@ -398,6 +656,107 @@ index ac32659..fb1bb7d 100644
      fn following_camera_stops_before_walls_and_hides_skin_when_cramped() {
          let wall = World::fixture(&[(vec3(-60., -100., -100.), vec3(-50., 100., 100.))]);
          let (camera, target, visible) = follow_camera(&wall, Vec3::ZERO, Vec3::X);
+diff --git a/src/cheshire.rs b/src/cheshire.rs
+index 92e245e..7de8c08 100644
+--- a/src/cheshire.rs
++++ b/src/cheshire.rs
+@@ -323,6 +323,7 @@ fn place(world: &World, feet: Vec3, yaw: f32) -> Option<Transform> {
+ pub struct Art {
+     model: crate::npc::Puppet,
+     material: crate::character::SkinMaterial,
++    watch: crate::facial::Watch,
+ }
+ impl Art {
+     pub fn load(assets: &mut Assets) -> Result<Self> {
+@@ -335,11 +336,27 @@ impl Art {
+                 &specs,
+             )?,
+             material: crate::character::skin_material()?,
++            watch: Default::default(),
+         })
+     }
+     pub fn story_pose(&mut self, story: &Story) {
+         self.model.mouth(story.mouth(&["summoned_cheshire"]));
+     }
++    /// Handheld: the original summon (fgame CheshireCatHelp) spawns the cat
++    /// with its yaw toward Alice, turns its AI off and sends it
++    /// "headwatch $player". The body keeps that first yaw; the head follows
++    /// Alice while she moves.
++    pub fn watch(&mut self, hints: &Hints, dt: f32, eye: Vec3) {
++        let Some(transform) = hints.appearance.as_ref().and_then(|a| a.transform) else {
++            self.watch = Default::default();
++            self.model.watch(Default::default());
++            return;
++        };
++        let head = transform.translation + Vec3::Z * 32.;
++        self.watch
++            .update(dt, Some(transform.rotation.conjugate() * (eye - head)));
++        self.model.watch(self.watch.clone());
++    }
+     pub fn draw(
+         &mut self,
+         hints: &Hints,
+diff --git a/src/console.rs b/src/console.rs
+index 57ed357..fe199c7 100644
+--- a/src/console.rs
++++ b/src/console.rs
+@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
+     "itemlist",
+     "cheshire",
+     "fullbright",
++    "setpos",
+     "quit",
+ ];
+ #[derive(Debug, PartialEq)]
+@@ -47,6 +48,7 @@ pub enum Command {
+     Items,
+     Cheshire,
+     Fullbright,
++    SetPos(Vec3),
+     Quit,
+ }
+ pub fn parse(line: &str) -> Result<Command, String> {
+@@ -84,6 +86,10 @@ pub fn parse(line: &str) -> Result<Command, String> {
+         ["cheshire"] => Ok(Command::Cheshire),
+         ["fullbright"] => Ok(Command::Fullbright),
+         ["quit"] => Ok(Command::Quit),
++        ["setpos", x, y, z] => {
++            let n = |v: &str| number(v, -65536., 65536.);
++            Ok(Command::SetPos(vec3(n(x)?, n(y)?, n(z)?)))
++        }
+         _ => Err("Unknown command or arguments. Type help for supported commands.".into()),
+     }
+ }
+@@ -319,6 +325,7 @@ mod tests {
+                 Command::Give("w_knife.tik".into()),
+             ),
+             ("map pandemonium", Command::Map("pandemonium".into(), None)),
++            ("setpos -4932 5376 -100.5", Command::SetPos(vec3(-4932., 5376., -100.5))),
+         ] {
+             assert_eq!(parse(text), Ok(expected), "{text}");
+         }
+@@ -332,6 +339,8 @@ mod tests {
+             "cg_cameradist 2048",
+             "give ../w_knife.tik",
+             "give w_knife.tik;quit",
++            "setpos 1 2",
++            "setpos 1 2 NaN",
+             "notarget 1",
+             "wuss extra",
+         ] {
+diff --git a/src/coop/preview.rs b/src/coop/preview.rs
+index 6833ee4..6f0be17 100644
+--- a/src/coop/preview.rs
++++ b/src/coop/preview.rs
+@@ -909,7 +909,7 @@ pub async fn run(assets: &mut Assets, options: &Options, launch: &Launch) -> Res
+                 targets.extend(arena.stage.interactions.shot_targets());
+                 aim_pointer.draw(&crate::combat::Context { world: &scene.world, targets: &targets },
+                     crate::targeting::Sight { eye: body.player.eye(), direction,
+-                        weapon: can_aim.then(|| personal.equipped()).flatten() },
++                        weapon: can_aim.then(|| personal.equipped()).flatten(), shots: None },
+                     elapsed, camera_eye, &scene.atmosphere);
+                 hud.draw_pickups(&arena.pickups, personal, camera_eye, frame.tick as f32 * FIXED_DT);
+                 pickup_art.draw(&arena.pickups, personal, &arena.visit_key, &scene.atmosphere, camera_eye, frame.tick as f32 * FIXED_DT);
 diff --git a/src/environment.rs b/src/environment.rs
 index d6d6252..1e4fee5 100644
 --- a/src/environment.rs
@@ -432,6 +791,84 @@ index d6d6252..1e4fee5 100644
      pub fn background(&self) -> Color {
          if self.liquid.w > 0. {
              Color::new(self.liquid.x, self.liquid.y, self.liquid.z, 1.)
+diff --git a/src/fortress/cinema.rs b/src/fortress/cinema.rs
+index 9500afc..3ee97b5 100644
+--- a/src/fortress/cinema.rs
++++ b/src/fortress/cinema.rs
+@@ -50,6 +50,32 @@ impl State {
+     pub fn active(&self) -> bool {
+         self.beat.is_some()
+     }
++    /// Handheld: the black far-plane fog of the airship flight, from
++    /// maps/cinematics/fortress1_cinematics.scr. Fortress1_Start sets
++    /// farplane 1200 (colour 0 0 0); Fortress1_Cinema2 starts
++    /// Fortress1_Cinematic_Fade_Fog half a second in (to 768 over 10 s);
++    /// Fortress1_Cinema3 fades it to 0 over 3 s, and distance 0 means no
++    /// fog. scripts/utils.scr fadefog interpolates linearly. Skipping runs
++    /// Fortress1_End2, whose setfarplane(0) removes it at once.
++    pub fn arrival_fog(&self) -> Option<Vec4> {
++        if self.beat != Some(Beat::Arrival) {
++            return None;
++        }
++        let t = self.time;
++        let thicken = CAVE + 0.5;
++        let distance = if t < thicken {
++            1200.
++        } else if t < thicken + 10. {
++            1200. + (768. - 1200.) * (t - thicken) / 10.
++        } else if t < EXTERIOR {
++            768.
++        } else if t < EXTERIOR + 3. {
++            768. * (1. - (t - EXTERIOR) / 3.)
++        } else {
++            return None;
++        };
++        Some(vec4(0., 0., 0., distance))
++    }
+     pub fn scene_id(&self) -> Option<&'static str> {
+         self.beat.map(|b| match b {
+             Beat::Arrival => ARRIVAL,
+@@ -246,9 +272,11 @@ impl Data {
+             let wav = hound::WavReader::new(std::io::Cursor::new(
+                 assets.read(&format!("sound/character/{path}"))?,
+             ))?;
++            // Handheld: Fortress1_Cinematic_Airship_Talk waits
++            // waitForDialog( $riding_gnome, 0 ), then waitForDialog(
++            // $fakeplayer, 2 ) and wait( 6 ).
+             line_starts[i + 1] = line_starts[i]
+                 + wav.duration() as f32 / wav.spec().sample_rate as f32
+-                + 0.35
+                 + if i == 1 { 8. } else { 0. };
+         }
+         let world = World::from_bsp(map)?;
+@@ -884,3 +912,27 @@ impl Art {
+         gl_use_default_material();
+     }
+ }
++
++#[cfg(test)]
++mod handheld_tests {
++    use super::*;
++    #[test]
++    fn arrival_flight_fog_follows_the_original_script() {
++        let at = |time: f32| {
++            State {
++                beat: Some(Beat::Arrival),
++                time,
++                ..State::fresh(false)
++            }
++            .arrival_fog()
++            .map(|f| f.w)
++        };
++        assert_eq!(at(0.), Some(1200.));
++        assert_eq!(at(CAVE + 0.4), Some(1200.));
++        assert!((at(CAVE + 5.5).unwrap() - 984.).abs() < 0.01);
++        assert_eq!(at(30.), Some(768.));
++        assert!((at(EXTERIOR + 1.5).unwrap() - 384.).abs() < 0.01);
++        assert_eq!(at(EXTERIOR + 3.), None);
++        assert_eq!(State::fresh(true).arrival_fog(), None);
++    }
++}
 diff --git a/src/frame_profile.rs b/src/frame_profile.rs
 index 6e7f012..e5a7a79 100644
 --- a/src/frame_profile.rs
@@ -869,7 +1306,7 @@ index bf852fb..99e9b6a 100644
      let v = vec2(x as f32 / 32767., y as f32 / 32767.);
      let length = v.length();
 diff --git a/src/interaction.rs b/src/interaction.rs
-index 7bf39ee..49662f6 100644
+index 7bf39ee..24fe4b1 100644
 --- a/src/interaction.rs
 +++ b/src/interaction.rs
 @@ -1048,9 +1048,11 @@ impl Interactions {
@@ -952,6 +1389,20 @@ index 7bf39ee..49662f6 100644
          if dt > 0. {
              for slot in &mut self.levels {
                  if let Some(name) = slot.ctl.take_presentation_event() { self.presentation.event(name); }
+@@ -1682,6 +1694,13 @@ impl Interactions {
+         }) {
+             return false;
+         }
++        // Handheld: the Elder Gnome's first line waits for the opening fade.
++        if self.pandemonium.as_ref().is_some_and(|p| {
++            p.state.cinema.beat == Some(crate::pandemonium::cinema::Beat::Warning)
++                && p.state.cinema.time < crate::pandemonium::cinema::WARNING_LEAD
++        }) {
++            return false;
++        }
+         self.village
+             .as_ref()
+             .is_none_or(|v| v.cinema.prepare_story(story))
 diff --git a/src/lighting.rs b/src/lighting.rs
 index 019160b..456c507 100644
 --- a/src/lighting.rs
@@ -1114,6 +1565,366 @@ index b780bd4..9be8229 100644
      fn release_and_recapture_ignore_absolute_cursor_jumps() {
          let mut previous = None;
          assert_eq!(
+diff --git a/src/main.rs b/src/main.rs
+index 7daca4e..1a92c52 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -109,6 +109,7 @@ mod story;
+ mod tan;
+ mod targeting;
+ mod texture;
++mod timeline;
+ mod traversal;
+ mod ui;
+ mod ui_probe;
+diff --git a/src/menu.rs b/src/menu.rs
+index c7114e7..8feef3d 100644
+--- a/src/menu.rs
++++ b/src/menu.rs
+@@ -63,6 +63,8 @@ impl Page {
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum Action {
+     Resume,
++    // Handheld: the main menu no longer offers co-op.
++    #[allow(dead_code)]
+     Coop,
+     Chapters,
+     Save(Slot),
+@@ -793,9 +795,7 @@ impl Menu {
+                 if self.post_game || self.frontend {
+                     buttons.pop();
+                 }
+-                buttons.push(Button::text(
+-                    Rect::new(18., 410., 150., 36.), "Co-op", Click::Action(Action::Coop),
+-                ));
++                // Handheld: no co-op entry; the original menu has none.
+                 buttons
+             }
+             Page::Settings => {
+@@ -1693,8 +1693,6 @@ impl Menu {
+                     }
+                     let click = if page == Page::Main && input.ui(KeyCode::Tab) {
+                         Some(Click::Action(Action::Chapters))
+-                    } else if page == Page::Main && is_key_pressed(KeyCode::C) {
+-                        Some(Click::Action(Action::Coop))
+                     } else if input.ui(KeyCode::Escape) {
+                         Some(Click::Back)
+                     } else if page == Page::Quit && is_key_pressed(KeyCode::Y) {
+diff --git a/src/movement.rs b/src/movement.rs
+index 0e70e57..9227d2b 100644
+--- a/src/movement.rs
++++ b/src/movement.rs
+@@ -59,6 +59,14 @@ pub struct Player {
+     rope_cooldown: f32,
+     #[serde(default)]
+     pub knockback_time: f32,
++    /// Handheld: the horizontal direction a hit came from (opposite its
++    /// knockback), for Alice's directional pain gesture. Not saved.
++    #[serde(skip)]
++    pub hit_from: Option<Vec3>,
++    /// Handheld: the latest movement input (world space, relative to the
++    /// view), for the original leg yaw and back-pedal gait. Not saved.
++    #[serde(skip)]
++    pub wish: Vec2,
+     #[serde(default)]
+     pub updraft_time: f32,
+     #[serde(default)]
+@@ -146,6 +154,8 @@ impl Player {
+             rope: None,
+             rope_cooldown: 0.,
+             knockback_time: 0.,
++            hit_from: None,
++            wish: Vec2::ZERO,
+             updraft_time: 0.,
+             script_motion: 0,
+             script_rope_rise: 0.,
+@@ -189,6 +199,7 @@ impl Player {
+         }
+         self.cancel_climb();
+         self.release_rope();
++        self.hit_from = (-impulse.truncate()).try_normalize().map(|d| d.extend(0.));
+         self.velocity = (self.velocity + impulse).clamp_length_max(10000.);
+         self.knockback_time = 0.2;
+         if self.velocity.z > 1. {
+@@ -334,9 +345,13 @@ impl Player {
+             })
+     }
+     pub fn tick(&mut self, world: &World, input: Controls) {
++        self.wish = input.wish;
+         self.ledge_cooldown = (self.ledge_cooldown - FIXED_DT).max(0.);
+         self.rope_cooldown = (self.rope_cooldown - FIXED_DT).max(0.);
+         self.knockback_time = (self.knockback_time - FIXED_DT).max(0.);
++        if self.knockback_time <= 0. {
++            self.hit_from = None;
++        }
+         self.steam = world.traversal.updraft(self.feet);
+         self.updraft_time = if self.steam {
+             0.1
+diff --git a/src/npc.rs b/src/npc.rs
+index aaad791..4d13e5c 100644
+--- a/src/npc.rs
++++ b/src/npc.rs
+@@ -1718,6 +1718,13 @@ impl Actor {
+         if !dt.is_finite() || dt <= 0. {
+             return;
+         }
++        // Handheld: every map script turns its Cheshire Cats' AI off and only
++        // gives them "headwatch $player"; none ever turns a cat's body. The
++        // cat keeps the angle of its map entity or warp node and follows
++        // Alice with its head alone (see story_pose and facial::Watch).
++        if self.spawn.model == "c_cheshire" {
++            return;
++        }
+         let delta = eye - self.target();
+         if delta.truncate().length_squared() < 0.01 {
+             return;
+@@ -4485,6 +4492,18 @@ mod tests {
+         assert!((0. ..=crate::collision::SKIN + 0.001).contains(&p.z));
+     }
+     #[test]
++    fn cheshire_cats_keep_their_body_angle_while_alice_moves() {
++        let mut a = actor();
++        a.spawn.model = "c_cheshire".into();
++        a.yaw = 1.;
++        let open = World::fixture(&[]);
++        for _ in 0..120 {
++            a.face(1. / 60., &open, vec3(-300., 40., 32.), true);
++            a.face(1. / 60., &open, vec3(-300., 40., 32.), false);
++        }
++        assert_eq!(a.yaw, 1.);
++    }
++    #[test]
+     fn attentive_facing_turns_toward_alice_during_dialogue_without_advancing_ai() {
+         let mut a = actor();
+         a.yaw = 179_f32.to_radians();
+diff --git a/src/pandemonium/cinema.rs b/src/pandemonium/cinema.rs
+index 297d3bb..4a31ced 100644
+--- a/src/pandemonium/cinema.rs
++++ b/src/pandemonium/cinema.rs
+@@ -62,7 +62,21 @@ pub struct State {
+     pub return_done: bool,
+     pub home: Vec3,
+     pub home_set: bool,
++    /// Handheld: time left in the current line and its pause (from Story).
++    #[serde(skip)]
++    pub remaining: f32,
++    /// Handheld: clock of the Elder Gnome's disappearance, which the original
++    /// plays in gameplay after the scene (OG1_Disappear). Not saved: a loaded
++    /// game never replays it.
++    #[serde(skip, default = "vanish_over")]
++    pub vanish: f32,
+ }
++fn vanish_over() -> f32 {
++    f32::MAX
++}
++/// Handheld: Elder_Gnome1_Warn_Thread opens with cam_fadeout( .5 ) over the
++/// gameplay view and wait( .5 ) before its camera and first line.
++pub const WARNING_LEAD: f32 = 0.5;
+ impl State {
+     pub fn fresh() -> Self {
+         Self {
+@@ -71,6 +85,7 @@ impl State {
+         }
+     }
+     pub fn start(&mut self, beat: Beat) {
++        crate::timeline::event("scene", &format!("pandemonium {beat:?}"));
+         self.beat = Some(beat);
+         self.time = 0.;
+         self.shot = 0;
+@@ -242,6 +257,7 @@ impl Pandemonium {
+             Some(Beat::BoardShip | Beat::Flight) => DEPARTURE,
+             _ => return,
+         };
++        s.remaining = story.remaining().unwrap_or(0.);
+         if let Some((line, time)) = story.progress(event) {
+             s.line = line;
+             s.line_time = time;
+@@ -269,7 +285,11 @@ impl Pandemonium {
+     }
+     pub fn dialogue_complete(&mut self, name: &str) {
+         if name == WARNING && self.state.cinema.beat == Some(Beat::Warning) {
++            // Handheld: the key shot runs on under the closing white fade.
++            let (shot, time) = (self.state.cinema.shot, self.state.cinema.shot_time);
+             self.state.cinema.start(Beat::Vanish);
++            self.state.cinema.shot = shot;
++            self.state.cinema.shot_time = time;
+         }
+         if name == DEPARTURE && self.state.departure {
+             self.state.dialogue_done = true;
+@@ -283,6 +303,7 @@ impl Pandemonium {
+         player.script_facing = std::f32::consts::PI;
+         self.state.cinema.warning_done = true;
+         self.state.cinema.beat = None;
++        self.state.cinema.vanish = 0.;
+         self.release_control(player);
+     }
+     fn finish_return(&mut self, player: &mut Player) {
+@@ -350,6 +371,9 @@ impl Pandemonium {
+     }
+     pub(super) fn advance_cinema(&mut self, dt: f32, player: &mut Player) {
+         let s = &mut self.state.cinema;
++        if s.warning_done && s.vanish < 60. {
++            s.vanish += dt;
++        }
+         if s.beat.is_none() {
+             return;
+         }
+@@ -360,11 +384,11 @@ impl Pandemonium {
+         s.time += dt;
+         s.shot_time += dt;
+         match s.beat {
++            Some(Beat::Warning) if s.time < WARNING_LEAD => {}
+             Some(Beat::Warning | Beat::Vanish) => {
+                 player.feet = self.cinema.at("elder_gnome1_player_node2");
+-                if s.beat == Some(Beat::Vanish)
+-                    && s.time >= self.cinema.duration("c_gnomeold", "vanish01") + 2.5
+-                {
++                // Handheld: cam_fadeout( .5 ), wait( .5 ), End_Cinematic_Fast.
++                if s.beat == Some(Beat::Vanish) && s.time >= 0.5 {
+                     self.finish_warning(player);
+                 }
+             }
+@@ -393,15 +417,16 @@ impl Pandemonium {
+         let s = &self.state.cinema;
+         let data = &self.cinema;
+         match s.beat {
++            Some(Beat::Warning) if s.time < WARNING_LEAD => None,
+             Some(Beat::Warning) => Some(
+                 data.tracks[match s.shot {
+                     0 => "elder_gnome1_cam_path1",
+                     1 => "gnome_sad1",
+                     _ => "pand_key_p1",
+                 }]
+-                .sample(s.shot_time),
++                .sample(if s.shot == 0 { s.shot_time - WARNING_LEAD } else { s.shot_time }),
+             ),
+-            Some(Beat::Vanish) => Some(data.tracks["elder_gnome1_cam_path1"].sample(0.)),
++            Some(Beat::Vanish) => Some(data.tracks["pand_key_p1"].sample(s.shot_time)),
+             Some(Beat::Return) => Some(data.tracks["gnome_leavep1"].sample((s.time - 0.5).max(0.))),
+             Some(Beat::BoardShip) => Some(data.tracks["pand_endsp1"].sample(s.time)),
+             Some(Beat::Landing) => Some(
+@@ -473,12 +498,29 @@ impl Pandemonium {
+         let s = &self.state.cinema;
+         if let Some(beat) = s.beat {
+             let end = match beat {
+-                Beat::Vanish => Some(self.cinema.duration("c_gnomeold", "vanish01") + 2.5),
++                Beat::Vanish => Some(0.5),
+                 Beat::Return => Some(self.cinema.return_duration()),
+                 Beat::Landing => Some(9.5 - self.rail_times[90] + self.cinema.end_camera_time),
+                 _ => None,
+             };
+             let out = end.map_or(0., |end| ((s.time - end + 0.5) / 0.5).clamp(0., 1.));
++            if beat == Beat::Vanish {
++                return out;
++            }
++            if beat == Beat::Warning {
++                // Handheld: white fade-out of the gameplay view, then fade-in
++                // on the first shot; before the key shot (line 8) the script
++                // fades out after Alice's line and in again with the cut.
++                return if s.time < WARNING_LEAD {
++                    s.time / WARNING_LEAD
++                } else if s.line == 7 && s.remaining < 0.5 {
++                    ((0.5 - s.remaining) / 0.5).clamp(0., 1.)
++                } else if s.line == 8 && s.line_time < 0.5 {
++                    1. - s.line_time / 0.5
++                } else {
++                    (1. - (s.time - WARNING_LEAD) / 0.5).clamp(0., 1.)
++                };
++            }
+             (1. - s.time / 0.5).clamp(0., 1.).max(out)
+         } else if self.state.cart == Cart::Boarding {
+             (1. - self.state.time).clamp(0., 1.)
+@@ -561,10 +603,12 @@ impl Art {
+         self.pipe_pose = None;
+         let s = &p.state.cinema;
+         let d = &p.cinema;
+-        if matches!(s.beat, Some(Beat::Warning | Beat::Vanish)) {
++        // Handheld: the scene's performers start with its first shot.
++        let acting = if s.beat == Some(Beat::Warning) { s.time - WARNING_LEAD } else { s.time };
++        if matches!(s.beat, Some(Beat::Warning | Beat::Vanish)) && acting >= 0. {
+             let (clip, time, looping) = d.acting(
+                 "alice",
+-                s.time,
++                acting,
+                 &[
+                     ("idle_stand", Some(4.)),
+                     ("idle_stand_rocktoes", Some(5.)),
+@@ -583,13 +627,17 @@ impl Art {
+                 fullbright,
+             );
+         }
+-        if !s.warning_done {
++        let vanish01 = d.duration("c_gnomeold", "vanish01");
++        let vanishing = s.warning_done && s.vanish < vanish01 + 2.5;
++        if !s.warning_done || vanishing {
+             let (clip, time, looping, scale, position, yaw) = if s.beat == Some(Beat::Vanish) {
+-                let duration = d.duration("c_gnomeold", "vanish01");
+-                if s.time < duration {
++                ("idle", s.time, true, 1., d.at("elder_gnome1_node3"), 0.)
++            } else if vanishing {
++                let duration = vanish01;
++                if s.vanish < duration {
+                     (
+                         "vanish01",
+-                        s.time,
++                        s.vanish,
+                         false,
+                         1.,
+                         d.at("elder_gnome1_node3"),
+@@ -598,9 +646,9 @@ impl Art {
+                 } else {
+                     (
+                         "vanish02",
+-                        s.time - duration,
++                        s.vanish - duration,
+                         true,
+-                        (1. - (s.time - duration) / 2.5).max(0.),
++                        (1. - (s.vanish - duration) / 2.5).max(0.),
+                         d.at("elder_gnome1_node3"),
+                         0.,
+                     )
+@@ -608,7 +656,7 @@ impl Art {
+             } else if s.beat == Some(Beat::Warning) {
+                 let (c, t, l) = d.acting(
+                     "c_gnomeold",
+-                    s.time,
++                    acting.max(0.),
+                     &[
+                         ("pipetalk02", None),
+                         ("idle", Some(9.)),
+diff --git a/src/particles.rs b/src/particles.rs
+index cd30c47..7592567 100644
+--- a/src/particles.rs
++++ b/src/particles.rs
+@@ -1164,6 +1164,16 @@ impl Attached {
+         }
+     }
+     /// Attenuate this instance without changing shared materials or other effects.
++    /// Handheld: multiply every emitter's opacity by `factor`, which may be
++    /// above 1 to undo an earlier scale (the aim marker's idle fade).
++    pub(crate) fn scale_opacity(&mut self, factor: f32) {
++        if !factor.is_finite() || factor <= 0. {
++            return;
++        }
++        for e in &mut self.steam.emitters {
++            e.spec.alpha = (e.spec.alpha * factor).clamp(0., 1.);
++        }
++    }
+     pub(crate) fn attenuate(&mut self, opacity: f32) {
+         for e in &mut self.steam.emitters {
+             e.spec.alpha *= opacity.clamp(0., 1.);
+diff --git a/src/pool/cinema.rs b/src/pool/cinema.rs
+index 4edaadf..8ffba7b 100644
+--- a/src/pool/cinema.rs
++++ b/src/pool/cinema.rs
+@@ -105,6 +105,7 @@ impl State {
+         }
+     }
+     pub(super) fn start(&mut self, beat: Beat) {
++        crate::timeline::event("scene", &format!("pool {beat:?}"));
+         self.beat = Some(beat);
+         self.time = 0.;
+         self.shot = 0;
 diff --git a/src/powerups.rs b/src/powerups.rs
 index ae2549f..9e10721 100644
 --- a/src/powerups.rs
@@ -1192,7 +2003,7 @@ index cd3a6b6..a3d11e9 100644
              invert_mouse: false,
              camera_distance: 132.,
 diff --git a/src/render.rs b/src/render.rs
-index 2b5445b..a481792 100644
+index 2b5445b..3b36203 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -28,6 +28,30 @@ pub use water_check::check as check_water;
@@ -1270,7 +2081,17 @@ index 2b5445b..a481792 100644
  struct Layer {
      spec: Stage,
      textures: Vec<Texture2D>,
-@@ -163,22 +224,40 @@ fn transform_bounds(
+@@ -121,6 +182,9 @@ pub struct Scene {
+     sky_motion: Option<crate::sky_sequence::Motion>,
+     sky_props: Vec<Batch>,
+     sky_backdrop: Option<Texture2D>,
++    /// Handheld: fog the portal sky with the distance fog too (set each
++    /// frame; only the Fortress arrival flight asks for it).
++    sky_fog: bool,
+ }
+ #[derive(Default, Clone, Copy, serde::Serialize)]
+ pub struct DrawStats {
+@@ -163,22 +227,40 @@ fn transform_bounds(
      }
      (lo, hi)
  }
@@ -1327,7 +2148,7 @@ index 2b5445b..a481792 100644
  }
  fn selected_mesh(mesh: &Mesh, compact: bool) -> Mesh {
      if !compact {
-@@ -226,6 +305,18 @@ fn upload(image: texture::RgbaImage) -> Texture2D {
+@@ -226,6 +308,18 @@ fn upload(image: texture::RgbaImage) -> Texture2D {
      }
      t
  }
@@ -1346,7 +2167,7 @@ index 2b5445b..a481792 100644
  pub(crate) fn blend_index(b: Blend) -> usize {
      match b {
          Blend::Opaque => 0,
-@@ -298,12 +389,64 @@ thread_local! {
+@@ -298,12 +392,64 @@ thread_local! {
      static WORLD_MATERIALS: RefCell<BTreeMap<usize, Weak<Material>>> = RefCell::default();
  }
  pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
@@ -1413,7 +2234,7 @@ index 2b5445b..a481792 100644
          let mut uniforms = vec![
              UniformDesc::new("AtlasGrid", UniformType::Float2),
              UniformDesc::new("Fullbright", UniformType::Float1),
-@@ -341,7 +484,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+@@ -341,7 +487,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
              )
              .map_err(|e| anyhow::anyhow!("World shader: {e:?}"))?,
          );
@@ -1422,7 +2243,7 @@ index 2b5445b..a481792 100644
          Ok(material)
      })
  }
-@@ -507,22 +650,38 @@ fn draw_batch(
+@@ -507,22 +653,38 @@ fn draw_batch(
      context: &mut DrawContext<'_>,
  ) {
      context.stats.batches += 1;
@@ -1464,7 +2285,7 @@ index 2b5445b..a481792 100644
                  batch
                      .mesh
                      .indices
-@@ -561,6 +720,8 @@ fn draw_batch(
+@@ -561,6 +723,8 @@ fn draw_batch(
          }
      }
      context.stats.triangles += batch.mesh.indices.len() / 3 * batch.layers.len();
@@ -1473,7 +2294,7 @@ index 2b5445b..a481792 100644
      for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
          // Billboards use source UV corners to build geometry. Animated layer
          // UVs from the previous frame must not move or rotate those corners.
-@@ -637,9 +798,14 @@ fn draw_batch(
+@@ -637,9 +801,14 @@ fn draw_batch(
          triangles.sort_by(|a, b| distance(b).total_cmp(&distance(a)));
          batch.mesh.indices = triangles.into_iter().flatten().collect();
      }
@@ -1489,7 +2310,7 @@ index 2b5445b..a481792 100644
          for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
              let mut n = batch.normals[j];
              for deform in &batch.deforms {
-@@ -667,6 +833,8 @@ fn draw_batch(
+@@ -667,6 +836,8 @@ fn draw_batch(
                  )) as u8;
          }
          batch.mesh.texture = Some(layer.textures[layer.spec.frame(time)].clone());
@@ -1498,7 +2319,7 @@ index 2b5445b..a481792 100644
          if crate::render_fx::active() && batch.transparent() && !backdrop && !batch.sky {
              if let Ok(mut pass) = crate::render_fx::pass(
                  selected_mesh(
-@@ -792,6 +960,7 @@ impl Scene {
+@@ -792,6 +963,7 @@ impl Scene {
                  clear_background(Color::from_hex(0x303038));
                  set_camera(&camera);
                  crate::render_fx::begin_view(&camera, 0., &Atmosphere::default(), true);
@@ -1506,7 +2327,18 @@ index 2b5445b..a481792 100644
                  for m in &self.bound_materials {
                      Atmosphere::default().apply(m, camera.position);
                      m.set_uniform("Fullbright", 1_f32);
-@@ -1001,6 +1170,7 @@ impl Scene {
+@@ -842,6 +1014,10 @@ impl Scene {
+         }
+         Ok(())
+     }
++    /// Handheld: whether the portal sky gets the distance fog this frame.
++    pub fn set_sky_fog(&mut self, on: bool) {
++        self.sky_fog = on;
++    }
+     pub fn set_sky_origin(&mut self, origin: Vec3) {
+         self.sky_origin = Some(origin);
+     }
+@@ -1001,6 +1177,7 @@ impl Scene {
              visibility: &self.map.visibility,
              stats: DrawStats::default(),
          };
@@ -1514,7 +2346,7 @@ index 2b5445b..a481792 100644
          for m in &self.bound_materials {
              self.atmosphere.apply(m, camera);
              m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
-@@ -1175,8 +1345,9 @@ impl Scene {
+@@ -1175,8 +1352,9 @@ impl Scene {
                      .copied()
                      .filter(|_| !separate)
                      .filter(|&i| {
@@ -1526,7 +2358,7 @@ index 2b5445b..a481792 100644
                      });
                  let bi = if let Some(i) = existing {
                      i
-@@ -1474,6 +1645,43 @@ impl Scene {
+@@ -1474,6 +1652,43 @@ impl Scene {
                  },
              );
          }
@@ -1570,7 +2402,7 @@ index 2b5445b..a481792 100644
          let mut bound_materials = Vec::new();
          for material in &materials {
              if !bound_materials.iter().any(|m| Rc::ptr_eq(m, material)) {
-@@ -1481,6 +1689,15 @@ impl Scene {
+@@ -1481,6 +1696,15 @@ impl Scene {
              }
          }
          println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
@@ -1586,15 +2418,37 @@ index 2b5445b..a481792 100644
          Ok(Self {
              camera_portals,
              rope_shapes,
-@@ -1586,6 +1803,7 @@ impl Scene {
+@@ -1501,8 +1725,9 @@ impl Scene {
+             sky_rotation: crate::sky::rotation(name),
+             sky_motion: sky_motions.remove("skycamera01"),
+             sky_props,
+-            sky_backdrop: (name == "fortress1")
++            sky_backdrop: (name == "fortress1" && crate::sky::fortress_remaster())
+                 .then(|| Texture2D::from_rgba8(1, 1, &[0, 0, 0, 255])),
++            sky_fog: false,
+         })
+     }
+     pub fn update_ropes(
+@@ -1585,7 +1810,17 @@ impl Scene {
+                         .map_or(Quat::IDENTITY, |m| m.transform(time).1))
                  .inverse();
                  let sky_transform = (0, origin - r * origin, r);
-                 let plain = Atmosphere::default();
+-                let plain = Atmosphere::default();
++                // Handheld: under the original far plane the sky view is
++                // fogged like the world (the Fortress flight is almost black).
++                let plain = if self.sky_fog {
++                    Atmosphere {
++                        distance: self.atmosphere.distance,
++                        ..Default::default()
++                    }
++                } else {
++                    Atmosphere::default()
++                };
 +                note_fog(&plain);
                  for m in &self.bound_materials {
                      plain.apply(m, camera);
                      m.set_uniform("Fullbright", 1_f32);
-@@ -1665,6 +1883,7 @@ impl Scene {
+@@ -1665,6 +1900,7 @@ impl Scene {
                  }
              }
          }
@@ -1602,7 +2456,7 @@ index 2b5445b..a481792 100644
          for m in &self.bound_materials {
              self.atmosphere.apply(m, camera);
              m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
-@@ -1761,6 +1980,9 @@ pub fn clear_view_depth() {
+@@ -1761,6 +1997,9 @@ pub fn clear_view_depth() {
  /// Use the actual world layer shader, not a substitute, for cutout/sky/fog regressions.
  pub async fn check_layers(scene: &Scene) -> Result<()> {
      use anyhow::ensure;
@@ -1962,6 +2816,467 @@ index 3b18b44..22935e7 100644
      })
  }
  pub fn effect(mesh: &Mesh, blend: Blend) {
+diff --git a/src/skeletal.rs b/src/skeletal.rs
+index a3f8c4e..9d04a26 100644
+--- a/src/skeletal.rs
++++ b/src/skeletal.rs
+@@ -388,7 +388,13 @@ impl Animation {
+                 }
+             })
+             .collect();
+-        let sum: f32 = weights.iter().sum();
++        let mut sum: f32 = weights.iter().sum();
++        let mut weights = weights;
++        // Handheld: back-pedal clips travel along -X; pace them by that.
++        if !vertical && sum < 0.001 {
++            weights = self.frames.iter().map(|f| (-f.delta.x).max(0.)).collect();
++            sum = weights.iter().sum();
++        }
+         let travel = if vertical { sum } else { self.distance };
+         if sum < 0.001 || travel < 0.001 {
+             return time;
+diff --git a/src/sky.rs b/src/sky.rs
+index a0cb35b..5415e83 100644
+--- a/src/sky.rs
++++ b/src/sky.rs
+@@ -4,11 +4,23 @@ use anyhow::Result;
+ use macroquad::prelude::*;
+ use std::collections::BTreeSet;
+ 
++/// Handheld: LOOKING_GLASS_FORTRESS_SKY=remaster keeps Looking Glass's
++/// vortex in Fortress 1's outer void. Anything else (the default, "original")
++/// keeps the original black void (textures/common/black) and the black
++/// far-plane fog of the airship flight.
++pub fn fortress_remaster() -> bool {
++    static REMASTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *REMASTER.get_or_init(|| {
++        std::env::var("LOOKING_GLASS_FORTRESS_SKY")
++            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("remaster"))
++    })
++}
+ /// Remaster presentation: carry the existing vortex into Fortress 1's outer void.
+ /// Only large outer-shell faces in the playable exterior and airship staging
+ /// rooms qualify. Windows, props and the interior sky room remain opaque.
+ pub fn fortress_exterior(name: &str, model: usize, material: &str, min: Vec3, max: Vec3) -> bool {
+     name == "fortress1"
++        && fortress_remaster()
+         && model == 0
+         && material == "textures/common/black"
+         && min.y >= 1600.
+diff --git a/src/story.rs b/src/story.rs
+index 4e25ceb..180feac 100644
+--- a/src/story.rs
++++ b/src/story.rs
+@@ -264,6 +264,15 @@ struct Sequence {
+     lines: Vec<Line>,
+ }
+ impl Sequence {
++    /// Handheld: the original thread's wait before its first line, while the
++    /// Cat appears (Exit_Cat_Thread wait( 1 ); Climb_Cat_Thread wait( 1 ) twice).
++    fn lead(&self) -> f32 {
++        match self.id.as_str() {
++            "Exit_Cat_Thread" => 1.,
++            "Climb_Cat_Thread" => 2.,
++            _ => 0.,
++        }
++    }
+     fn pause_after_line(&self, index: usize) -> f32 {
+         if matches!(self.id.as_str(), crate::levels::wchess2::TALK | crate::levels::wchess2::LAST) { return 1.; }
+         if self.id == crate::levels::garden4::TALK {
+@@ -273,6 +282,29 @@ impl Sequence {
+         if self.id == "Torchgnome3_Dialog_part2" && index < 6 {
+             return crate::village::cinema::gnome3::PAUSES[index];
+         }
++        // Handheld: the village scripts' own waitForDialog delays.
++        match self.id.as_str() {
++            // Rabbit's line, then Gvillage_Start_Dialog.
++            "entry" => return [1., 0.5, 1., 0.5, 1., 1.][index.min(5)],
++            "knife_cat" => return 1.,
++            // The Gnome runs off straight after his last line; the Bridge
++            // Cat's line ends with waitForDialog( $bridge_cat, 1 ).
++            "Torchgnome1_Dialog" => return [1., 1., 0., 1.][index.min(3)],
++            // gt2001 .3, alcz1005 1, gt2002 .2, alcz1006 1, Essence Cat 1.
++            "Torchgnome2_Dialog" => return [0.3, 1., 0.2, 1., 1.][index.min(4)],
++            // catz106 .2, alcz1010 .5, catz107 0 (after the reviewed six).
++            "Torchgnome3_Dialog_part2" => return [0.2, 0.5, 0.][(index - 6).min(2)],
++            // gt4001 1, alcz1011 1, gt4002 .2 (then the scene waits 2.5 s).
++            "Torchgnome4_Dialog" => return [1., 1., 0.2][index.min(2)],
++            // Pandemonium_Persue_Dialog; after alcz1015 also the 0.5 s fade
++            // and wait before the key shot.
++            "Elder_Gnome1_Warn_Thread" => {
++                return [0.3, 0.2, 1., 1., 0.3, 0.2, 0.2, 1., 1.][index.min(8)]
++            }
++            // The airship talk: the Gnome's line runs straight into Alice's.
++            "Fortress1_Start" => return [0., 2., 0., 0.][index.min(3)],
++            _ => {}
++        }
+         if self.id == crate::levels::garden1::TURTLE {
+             return [0.5, 0.3, 0.4, 0.2, 0.4][index.min(4)];
+         }
+@@ -309,6 +341,13 @@ struct Playing {
+     index: usize,
+     elapsed: f32,
+     started: bool,
++    /// Time spent in the sequence's lead before its first line.
++    lead: f32,
++}
++impl Playing {
++    fn leading(&self) -> bool {
++        !self.started && self.index == 0 && self.lead < self.sequence.lead() - 1e-4
++    }
+ }
+ #[derive(Default)]
+ pub struct Story {
+@@ -402,6 +441,8 @@ impl Story {
+                 index: *index,
+                 elapsed: *elapsed,
+                 started: false,
++                // A restored line resumes at once; the lead belongs to a fresh start.
++                lead: f32::MAX,
+             })
+         } else {
+             None
+@@ -567,6 +608,11 @@ impl Story {
+             // Repeatable Gnome talk does not replay the one-time Cat cutaway.
+             sequence.lines.truncate(4);
+         }
++        if replay && self.map == "gvillage" && event == "Torchgnome1_Dialog" {
++            // Nor the Bridge Cat, which the original removes afterwards.
++            sequence.lines.truncate(3);
++        }
++        crate::timeline::event("beat", event);
+         self.queue.push_back(sequence);
+         true
+     }
+@@ -629,6 +675,7 @@ impl Story {
+             index,
+             elapsed,
+             started: false,
++            lead: f32::MAX,
+         });
+         true
+     }
+@@ -701,7 +748,13 @@ impl Story {
+         }
+     }
+     pub fn line(&self) -> Option<&Line> {
+-        self.current.as_ref().map(|p| &p.sequence.lines[p.index])
++        self.current.as_ref().filter(|p| !p.leading()).map(|p| &p.sequence.lines[p.index])
++    }
++    /// Time left in the current line and its pause.
++    pub fn remaining(&self) -> Option<f32> {
++        self.current.as_ref().map(|p| {
++            p.sequence.lines[p.index].duration + p.sequence.pause_after_line(p.index) - p.elapsed
++        })
+     }
+     /// Read-only replicated voice position; clients never tick dialogue locally.
+     pub(crate) fn voice_position(&self) -> Option<(&str, usize, &str, f32)> {
+@@ -725,6 +778,7 @@ impl Story {
+     pub fn cast(&self) -> Vec<&str> {
+         self.current
+             .as_ref()
++            .filter(|p| !p.leading())
+             .map(|p| p.sequence.lines.iter().map(|l| l.actor.as_str()).collect())
+             .unwrap_or_default()
+     }
+@@ -734,7 +788,9 @@ impl Story {
+         if dt <= 0. || !dt.is_finite() {
+             return false;
+         }
+-        if let Some(p) = &mut self.current {
++        if let Some(p) = self.current.as_mut().filter(|p| p.leading()) {
++            p.lead += dt.min(0.25);
++        } else if let Some(p) = &mut self.current {
+             let end = p.sequence.lines[p.index].duration + p.sequence.pause_after_line(p.index);
+             p.elapsed = (p.elapsed + dt.min(0.25)).min(end);
+             if advance && p.started {
+@@ -761,10 +817,11 @@ impl Story {
+                 index: 0,
+                 elapsed: 0.,
+                 started: false,
++                lead: 0.,
+             });
+         }
+         if let Some(p) = &mut self.current {
+-            if !p.started {
++            if !p.started && !p.leading() {
+                 p.started = true;
+                 return true;
+             }
+@@ -775,6 +832,7 @@ impl Story {
+         let had_line = self.line().is_some();
+         if self.tick(dt, advance) {
+             if let Some(line) = self.line() {
++                crate::timeline::event("line", &line.path);
+                 audio.speak_from(
+                     assets,
+                     &line.path,
+diff --git a/src/story/registry.rs b/src/story/registry.rs
+index 0c2b214..3010455 100644
+--- a/src/story/registry.rs
++++ b/src/story/registry.rs
+@@ -298,6 +298,9 @@ pub static LEGACY: &[BeatSpec] = &[
+         source_lines: 3,
+         calls: Calls::Legacy,
+     },
++    // Handheld: Torchgnome1_Dialog calls Bridge_Cat_Thread before its fade;
++    // append that Cat line after the three saved Gnome lines.
++    BeatSpec::linear("gvillage", "Torchgnome1_Dialog", "../gvillage", "Bridge_Cat_Thread", 1),
+     BeatSpec {
+         map: "gvillage",
+         event: "Torchgnome2_Dialog",
+diff --git a/src/targeting.rs b/src/targeting.rs
+index 6dd7837..2ce5cab 100644
+--- a/src/targeting.rs
++++ b/src/targeting.rs
+@@ -52,12 +52,58 @@ pub struct Sight {
+     pub direction: Vec3,
+     /// None suppresses the marker for menus, performances and unavailable weapons.
+     pub weapon: Option<usize>,
++    /// Handheld: Alice's shot counter. A change restarts the idle fade; None
++    /// (the co-op preview) keeps the marker at full strength.
++    pub shots: Option<u64>,
+ }
++/// Handheld, from the original Player reticle update (fgame): with reticle 2
++/// (Cards, Jacks), and with reticle 3 (Mallet) when the enemy lies within
++/// this view alignment, the locked enemy gets two markers circling it in
++/// opposite phase, at the angle level.time * 8 radians.
++const ORBIT_SPEED: f32 = 8.;
++const MALLET_ALIGNMENT: f32 = 0.95;
++/// Seconds after the last shot before the marker starts fading, how much it
++/// fades per second, and its faintest strength.
++const FADE_AFTER: f32 = 10.;
++const FADE_RATE: f32 = 0.1;
++const FADE_FLOOR: f32 = 0.15;
++
++/// The enemy circled by an orbiting marker, its centre and orbit radius.
++/// The radius is the original's half entity radius (|size| / 4), the value
++/// it uses when a model sets no "reticlesize".
++fn orbit(ctx: &combat::Context<'_>, sight: &Sight, rule: Rule) -> Option<(Vec3, f32)> {
++    if !matches!(rule.kind, 2 | 3) || !sight.eye.is_finite() {
++        return None;
++    }
++    let id = crate::weapons::acquire_target(ctx, sight.eye, sight.direction)?;
++    let target = ctx.targets.iter().find(|t| t.id == id)?;
++    let from = sight.eye - Vec3::Z * 20.;
++    let aligned = (target.center - from)
++        .normalize_or_zero()
++        .dot(sight.direction.normalize_or_zero());
++    (rule.kind == 2 || aligned > MALLET_ALIGNMENT)
++        .then_some((target.center, target.half.length() * 0.5))
++}
++fn fade(idle: f32) -> f32 {
++    if idle < FADE_AFTER {
++        1.
++    } else {
++        (1. - (idle - FADE_AFTER) * FADE_RATE).max(FADE_FLOOR)
++    }
++}
++
+ pub struct Pointer {
+     effect: Attached,
++    /// The second marker of an orbit, opposite the first.
++    second: Attached,
+     rules: Vec<Rule>,
+     age: f32,
+-    previous: Option<(usize, Vec3)>,
++    /// Weapon, marker position (the enemy's centre while orbiting), orbiting.
++    previous: Option<(usize, Vec3, bool)>,
++    idle: f32,
++    shots: Option<u64>,
++    /// Opacity factor currently applied to both effects.
++    strength: f32,
+ }
+ impl Pointer {
+     pub(crate) fn visible(&self) -> bool { self.previous.is_some() }
+@@ -75,10 +121,14 @@ impl Pointer {
+         // saturated flare. Keep the local artwork as a subdued aiming point.
+         effect.attenuate(0.1);
+         Ok(Self {
++            second: effect.fork(),
+             effect,
+             rules,
+             age: 0.,
+             previous: None,
++            idle: 0.,
++            shots: None,
++            strength: 1.,
+         })
+     }
+     pub fn draw(
+@@ -89,42 +139,92 @@ impl Pointer {
+         camera: Vec3,
+         atmosphere: &Atmosphere,
+     ) {
++        let dt = dt.clamp(0., 0.1);
++        match sight.shots {
++            Some(s) if self.shots == Some(s) => self.idle += dt,
++            Some(s) => {
++                self.shots = Some(s);
++                self.idle = 0.;
++            }
++            None => self.idle = 0.,
++        }
+         let point = sight.weapon.and_then(|weapon| {
+             let rule = *self.rules.get(weapon)?;
+-            Some((
+-                weapon,
+-                rule,
+-                endpoint(ctx, sight.eye, sight.direction, rule)?,
+-            ))
++            if rule.kind == 0 {
++                return None;
++            }
++            match orbit(ctx, &sight, rule) {
++                Some((center, radius)) => Some((weapon, rule, center, Some(radius))),
++                None => Some((
++                    weapon,
++                    rule,
++                    endpoint(ctx, sight.eye, sight.direction, rule)?,
++                    None,
++                )),
++            }
+         });
+-        let Some((weapon, rule, position)) = point else {
++        let Some((weapon, rule, position, radius)) = point else {
+             self.previous = None;
+             self.age = 0.;
+             return;
+         };
++        // Locking on keeps the original marker at full strength.
++        if radius.is_some() {
++            self.idle = 0.;
++        }
++        let strength = fade(self.idle);
++        if (strength - self.strength).abs() > 0.001 {
++            let factor = strength / self.strength;
++            self.effect.scale_opacity(factor);
++            self.second.scale_opacity(factor);
++            self.strength = strength;
++        }
+         // Do not leave a trail at the previous map, after a teleport, or when
+         // swapping to another marker type. Ordinary small aim motion keeps it.
+-        if self
+-            .previous
+-            .is_none_or(|(w, p)| w != weapon || p.distance(position) > 256.)
+-        {
++        if self.previous.is_none_or(|(w, p, o)| {
++            w != weapon || o != radius.is_some() || p.distance(position) > 256.
++        }) {
+             self.effect = self.effect.fork();
++            self.second = self.second.fork();
+             self.age = 0.;
+         }
+-        self.previous = Some((weapon, position));
+-        self.age += dt.clamp(0., 0.1);
++        self.previous = Some((weapon, position, radius.is_some()));
++        self.age += dt;
+         let color = if rule.kind == 4 { "red" } else { "blue" };
+-        self.effect.draw(
+-            self.age,
+-            0.2,
+-            |_, _| crate::skeletal::Transform {
+-                translation: position,
+-                rotation: Quat::IDENTITY,
+-            },
+-            |name, _, _| name == color,
+-            camera,
+-            atmosphere,
+-        );
++        let at = |translation| crate::skeletal::Transform {
++            translation,
++            rotation: Quat::IDENTITY,
++        };
++        match radius {
++            Some(r) => {
++                let offset =
++                    |t: f32| vec3((t * ORBIT_SPEED).sin() * r, (t * ORBIT_SPEED).cos() * r, 0.);
++                self.effect.draw(
++                    self.age,
++                    0.2,
++                    |t, _| at(position + offset(t)),
++                    |name, _, _| name == color,
++                    camera,
++                    atmosphere,
++                );
++                self.second.draw(
++                    self.age,
++                    0.2,
++                    |t, _| at(position - offset(t)),
++                    |name, _, _| name == color,
++                    camera,
++                    atmosphere,
++                );
++            }
++            None => self.effect.draw(
++                self.age,
++                0.2,
++                |_, _| at(position),
++                |name, _, _| name == color,
++                camera,
++                atmosphere,
++            ),
++        }
+     }
+ }
+ 
+@@ -172,6 +272,7 @@ pub async fn render_check(assets: &mut Assets) -> Result<()> {
+                         eye: vec3(0., 0., 48.),
+                         direction: Vec3::X,
+                         weapon,
++                        shots: None,
+                     },
+                     0.1,
+                     camera.position,
+@@ -237,6 +338,48 @@ mod tests {
+         );
+     }
+     #[test]
++    fn idle_marker_fades_like_the_original_after_ten_seconds() {
++        assert_eq!(fade(0.), 1.);
++        assert_eq!(fade(9.9), 1.);
++        assert!((fade(15.) - 0.5).abs() < 1e-6);
++        assert_eq!(fade(60.), FADE_FLOOR);
++    }
++    #[test]
++    fn cards_circle_the_locked_enemy_and_the_mallet_only_when_aligned() {
++        let world = World::fixture(&[]);
++        let targets = [combat::Target {
++            id: 3,
++            center: vec3(300., 120., 28.),
++            half: vec3(16., 16., 36.),
++        }];
++        let ctx = combat::Context {
++            world: &world,
++            targets: &targets,
++        };
++        let sight = Sight {
++            eye: vec3(0., 0., 48.),
++            direction: Vec3::X,
++            weapon: Some(1),
++            shots: None,
++        };
++        let cards = Rule {
++            kind: 2,
++            range: 3000.,
++        };
++        let (center, radius) = orbit(&ctx, &sight, cards).unwrap();
++        assert_eq!(center, targets[0].center);
++        assert!((radius - targets[0].half.length() * 0.5).abs() < 1e-4);
++        // About 22 degrees off: inside the 90-degree cone, outside the mallet's.
++        let mallet = Rule { kind: 3, ..cards };
++        assert!(orbit(&ctx, &sight, mallet).is_none());
++        let ahead = Sight {
++            direction: (targets[0].center - vec3(0., 0., 28.)).normalize(),
++            ..sight
++        };
++        assert!(orbit(&ctx, &ahead, mallet).is_some());
++        assert!(orbit(&ctx, &sight, Rule { kind: 1, ..cards }).is_none());
++    }
++    #[test]
+     fn reads_primary_weapon_rules_without_using_alternate_or_comments() {
+         let rule = Rule::read(
+             "// reticle 0\nreticle 2\nalternate reticle 3\nmaxrange 3000\nalternate maxrange 6000",
 diff --git a/src/texture.rs b/src/texture.rs
 index deddd25..c5b4896 100644
 --- a/src/texture.rs
@@ -2083,6 +3398,131 @@ index deddd25..c5b4896 100644
 +        assert!(scalable("Textures/Village/Wall.ftx") && !scalable("gfx/2d/fonts/a.tga"));
 +    }
  }
+diff --git a/src/timeline.rs b/src/timeline.rs
+new file mode 100644
+index 0000000..4e704f6
+--- /dev/null
++++ b/src/timeline.rs
+@@ -0,0 +1,119 @@
++//! Opt-in cutscene timeline (LOOKING_GLASS_TIMELINE=<file>) for comparing scene
++//! timing with the original engine's event log. One line per moment, in viewer
++//! seconds: beats queued, dialogue lines started, camera cuts, fades and the
++//! scripted-control state. Off by default; costs one branch per frame.
++use macroquad::prelude::Vec3;
++use std::{fs::File, io::Write, sync::Mutex, sync::OnceLock};
++
++struct State {
++    out: File,
++    steps: std::collections::VecDeque<(f64, String)>,
++    time: f64,
++    eye: Option<Vec3>,
++    step: f32,
++    fade: f32,
++    rising: i8,
++    scripted: bool,
++}
++
++fn state() -> Option<&'static Mutex<State>> {
++    static STATE: OnceLock<Option<Mutex<State>>> = OnceLock::new();
++    STATE
++        .get_or_init(|| {
++            let path = std::env::var_os("LOOKING_GLASS_TIMELINE")?;
++            let out = File::create(path).ok()?;
++            // "<seconds> <console command>" per line, in order.
++            let steps = std::env::var_os("LOOKING_GLASS_TIMELINE_STEPS")
++                .and_then(|p| std::fs::read_to_string(p).ok())
++                .unwrap_or_default()
++                .lines()
++                .filter_map(|l| {
++                    let (t, c) = l.trim().split_once(' ')?;
++                    Some((t.parse().ok()?, c.trim().to_string()))
++                })
++                .collect();
++            Some(Mutex::new(State {
++                out,
++                steps,
++                time: 0.,
++                eye: None,
++                step: 0.,
++                fade: 0.,
++                rising: 0,
++                scripted: false,
++            }))
++        })
++        .as_ref()
++}
++
++fn write(s: &mut State, kind: &str, detail: &str) {
++    let _ = writeln!(s.out, "{:.2}\t{kind}\t{detail}", s.time);
++}
++
++/// A discrete moment (a beat queued, a voice line started).
++pub fn event(kind: &str, detail: &str) {
++    if let Some(m) = state() {
++        if let Ok(mut s) = m.lock() {
++            write(&mut s, kind, detail);
++        }
++    }
++}
++
++/// The next scheduled console command whose time has come, logged as a step.
++pub fn due_command() -> Option<String> {
++    let m = state()?;
++    let mut s = m.lock().ok()?;
++    if s.steps.front().is_some_and(|(t, _)| *t <= s.time) {
++        let (_, c) = s.steps.pop_front()?;
++        write(&mut s, "step", &c);
++        return Some(c);
++    }
++    None
++}
++
++/// Once per viewer frame, with the final view and the scene fade, before the
++/// clock advances: derives cuts, fade turns and control changes.
++pub fn frame(dt: f32, eye: Vec3, target: Vec3, fade: f32, scripted: bool) {
++    let Some(m) = state() else { return };
++    let Ok(mut s) = m.lock() else { return };
++    if let Some(last) = s.eye {
++        let jump = eye.distance(last);
++        // A cut: far more than any authored camera glide covers in one frame.
++        if jump > 48. && jump > 6. * s.step.max(1.) {
++            let d = format!(
++                "eye {:.0} {:.0} {:.0} target {:.0} {:.0} {:.0}",
++                eye.x, eye.y, eye.z, target.x, target.y, target.z
++            );
++            write(&mut s, "cut", &d);
++        } else {
++            s.step = jump;
++        }
++    }
++    s.eye = Some(eye);
++    let rising = if fade > s.fade + 1e-4 {
++        1
++    } else if fade < s.fade - 1e-4 {
++        -1
++    } else {
++        0
++    };
++    if rising != s.rising {
++        let d = format!(
++            "{} from {:.2}",
++            match rising {
++                1 => "out",
++                -1 => "in",
++                _ => "hold",
++            },
++            s.fade
++        );
++        write(&mut s, "fade", &d);
++        s.rising = rising;
++    }
++    s.fade = fade;
++    if scripted != s.scripted {
++        write(&mut s, "scripted", if scripted { "on" } else { "off" });
++        s.scripted = scripted;
++    }
++    s.time += dt as f64;
++}
 diff --git a/src/ui.rs b/src/ui.rs
 index 7acddb0..260f787 100644
 --- a/src/ui.rs
@@ -2117,7 +3557,7 @@ index 7acddb0..260f787 100644
          let w = (self.font.width(text, size) + 56. * s)
              .min(760. * s).min(screen_width() - 32. * s);
 diff --git a/src/viewer.rs b/src/viewer.rs
-index bb66d3d..30667e0 100644
+index bb66d3d..1b985a9 100644
 --- a/src/viewer.rs
 +++ b/src/viewer.rs
 @@ -14,7 +14,9 @@ use anyhow::{Context, Result};
@@ -2131,7 +3571,7 @@ index bb66d3d..30667e0 100644
          miniquad_conf: Conf {
              window_title: "Looking Glass".into(),
              window_width: 1200,
-@@ -23,10 +25,22 @@ pub fn config() -> macroquad::conf::Conf {
+@@ -23,10 +25,31 @@ pub fn config() -> macroquad::conf::Conf {
              sample_count: 1,
              ..Default::default()
          },
@@ -2151,12 +3591,34 @@ index bb66d3d..30667e0 100644
 +        window.window_height = 480;
 +        window.high_dpi = false;
 +        window.fullscreen = true;
++    }
++    // Timeline and capture runs: a small window keeps software rendering fast.
++    if let Some((w, h)) = std::env::var("LOOKING_GLASS_WINDOW")
++        .ok()
++        .and_then(|v| v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))))
++    {
++        config.miniquad_conf.window_width = w;
++        config.miniquad_conf.window_height = h;
++        config.miniquad_conf.high_dpi = false;
      }
 +    config
  }
  
  use crate::render::Scene;
-@@ -190,36 +204,47 @@ impl LevelArt {
+@@ -181,6 +204,12 @@ impl LevelArt {
+             art.story_pose(story);
+         }
+     }
++    /// Handheld: the summoned Cheshire Cat's head follows Alice.
++    pub(crate) fn cheshire_watch(&mut self, hints: &crate::cheshire::Hints, dt: f32, eye: Vec3) {
++        if let Some(art) = &mut self.cheshire {
++            art.watch(hints, dt, eye);
++        }
++    }
+     pub(crate) fn draw(
+         &mut self,
+         i: &Interactions,
+@@ -190,36 +219,47 @@ impl LevelArt {
          fullbright: bool,
      ) {
          if let (Some(a), Some(f)) = (&mut self.fortress, &i.fortress) {
@@ -2204,7 +3666,7 @@ index bb66d3d..30667e0 100644
              a.school_staging = i
                  .school
                  .as_ref()
-@@ -228,6 +253,7 @@ impl LevelArt {
+@@ -228,6 +268,7 @@ impl LevelArt {
          }
          for (art, slot) in self.levels.iter_mut().zip(&i.levels) {
              if let Some(a) = art {
@@ -2212,7 +3674,7 @@ index bb66d3d..30667e0 100644
                  a.draw(&*slot.ctl, atmosphere, camera, fullbright);
              }
          }
-@@ -888,7 +914,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -888,7 +929,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          // Only completed active frames include the wait for presentation.
          let interval_start = crate::frame_profile::interval_start();
          crate::ui_probe::screen(if paused { "solo-paused" } else { "solo-play" }, &[], "");
@@ -2222,7 +3684,7 @@ index bb66d3d..30667e0 100644
          input.update(&preferences, window_focused());
          let overlay_before = menu || inventory_menu || console.open || paused;
          let context_before = (menu, inventory_menu, console.open, paused);
-@@ -1020,7 +1048,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1020,7 +1063,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              next_frame().await;
              continue;
          }
@@ -2231,7 +3693,43 @@ index bb66d3d..30667e0 100644
          let mut weapon_click;
          let mut weapon_input_enabled = false;
          let mut pending_transition = None;
-@@ -1699,6 +1727,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1100,8 +1143,11 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             clock.pause();
+             input.suppress();
+         }
+-        if console.open && focused {
+-            if let Some(command) = console.input(&chars) {
++        // Timeline runs (LOOKING_GLASS_TIMELINE_STEPS) issue their console commands at fixed times.
++        let step = crate::timeline::due_command();
++        if (console.open && focused) || step.is_some() {
++            let typed = if step.is_some() { None } else { console.input(&chars) };
++            if let Some(command) = step.map(|line| crate::console::parse(&line)).or(typed) {
+                 use crate::console::Command;
+                 match command {
+                     Err(message) => console.print(message),
+@@ -1112,7 +1158,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                         );
+                         console.print("wuss  give all|weapons|health|will|<item.tik>  itemlist");
+                         console.print("health <number>  cg_cameradist -45 (first person) / 128 (third person)");
+-                        console.print("cheshire  quit");
++                        console.print("cheshire  setpos <x y z>  quit");
+                         console
+                             .print("save / F5  quick save    load / F9  quick load    load auto");
+                         console.print("Map starts a fresh visit. While alive, restart recovers the entrance. After death, retry restores the last save or visit start.");
+@@ -1215,6 +1261,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                     Ok(Command::Noclip) => {
+                         console_fly = true;
+                     }
++                    Ok(Command::SetPos(feet)) => {
++                        player.feet = feet;
++                        player.velocity = Vec3::ZERO;
++                        player.grounded = false;
++                        console.print(format!("Feet {:.1} {:.1} {:.1}", feet.x, feet.y, feet.z));
++                    }
+                     Ok(Command::God) => {
+                         stats.god = !stats.god;
+                         console.print(format!("God mode {}", if stats.god { "ON" } else { "OFF" }));
+@@ -1699,6 +1751,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              }
              clock.pause();
          }
@@ -2239,7 +3737,7 @@ index bb66d3d..30667e0 100644
          if menu || console_map {
              clock.pause();
              let mut chapter_action = None;
-@@ -1881,6 +1910,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1881,6 +1934,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                          }
                      }
                  }
@@ -2247,7 +3745,7 @@ index bb66d3d..30667e0 100644
                  events.merge(interactions.update(
                      world_dt,
                      &scene.map,
-@@ -1889,6 +1919,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1889,6 +1943,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                      aim,
                      use_pressed && owner == UseOwner::World,
                  )?);
@@ -2255,7 +3753,7 @@ index bb66d3d..30667e0 100644
                  if events.damage > 0. {
                      stats.damage(events.damage);
                      hud.announce("Hazard / Sanity lost");
-@@ -1951,7 +1982,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1951,7 +2006,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                      swim: movement.clamp_length_max(1.),
                      rise: f32::from(held(KeyCode::Space)) - f32::from(held(KeyCode::LeftControl)),
                      jump: !overlay_before && pressed(KeyCode::Space),
@@ -2264,7 +3762,7 @@ index bb66d3d..30667e0 100644
                  };
                  interactions.filter_level_controls(&mut control);
                  let controlled = interactions
-@@ -1980,6 +2011,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1980,6 +2035,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                          player.velocity = Vec3::Z * player.velocity.z;
                      }
                      scene.world.set_weapon_obstacles(alice.ice_targets());
@@ -2272,7 +3770,7 @@ index bb66d3d..30667e0 100644
                      clock.advance(elapsed as f64, &scene.world, &mut player, control);
                  }
                  pos = player.eye();
-@@ -1988,7 +2020,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -1988,7 +2044,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                      player.grounded
                          && before_grounded
                          && player.immersion.level == 0
@@ -2281,7 +3779,7 @@ index bb66d3d..30667e0 100644
                      player.jumps > before_jumps,
                      player.landings > before_landings && before_fall < -90.,
                  );
-@@ -2096,6 +2128,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2096,6 +2152,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          } else {
              clock.pause();
          }
@@ -2289,7 +3787,7 @@ index bb66d3d..30667e0 100644
          let story_active = !paused
              && !menu
              && !inventory_menu
-@@ -2351,6 +2384,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2351,6 +2408,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                  }
              }
          }
@@ -2297,7 +3795,7 @@ index bb66d3d..30667e0 100644
          if !paused && !menu && !inventory_menu && !console_input && focused && stats.alive() {
              environment_clock += world_dt;
              steam.animate(environment_clock);
-@@ -2488,6 +2522,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2488,6 +2546,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              player.knockback(f.impulse);
              audio.feedback(&f);
          }
@@ -2305,7 +3803,7 @@ index bb66d3d..30667e0 100644
          npcs.summon(alice.ally_target());
          npcs.activate_levels(&interactions.levels);
          npcs.notarget(stats.ignores_alice());
-@@ -2544,6 +2579,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2544,6 +2603,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          }
          let death_animation =
              !stats.alive() && focused && !paused && !menu && !inventory_menu && !console_input;
@@ -2313,7 +3811,7 @@ index bb66d3d..30667e0 100644
          let mut targets = if story.busy() {
              Vec::new()
          } else {
-@@ -2578,7 +2614,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2578,7 +2638,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                  0.
              },
              &player,
@@ -2322,7 +3820,7 @@ index bb66d3d..30667e0 100644
              character::WeaponInput {
                  dice: stats.copies(6),
                  first_person: !third_person && !flying,
-@@ -2743,6 +2779,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2743,6 +2803,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if let Some((time, finished)) = rage_scene {
              alice.rage_scene(time, finished, &player);
          }
@@ -2330,7 +3828,33 @@ index bb66d3d..30667e0 100644
          let mut pand_camera = interactions.camera_after(
              interactions
                  .duchess
-@@ -2899,6 +2936,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2863,6 +2924,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+             .map_or(Vec3::ZERO, |p| p.quake_offset())
+             + interactions.levels.iter().map(|s| s.ctl.quake_offset()).sum::<Vec3>();
+         let (camera, target) = (view.eye + quake, view.target + quake);
++        crate::timeline::frame(dt, camera, target, fade.a, interactions.scripted());
+         let show_alice = !interactions.level_hides_player() && if scripted_camera.is_some() {
+             rage_scene.is_some_and(|(_, finished)| !finished)
+                 || (cinematic_camera.is_some_and(|(_, _, show)| show) && pand_camera.is_none())
+@@ -2888,6 +2950,17 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+         scene.atmosphere.liquid =
+             crate::water::Liquid::from_contents(scene.world.liquid_at(camera)).tint();
+         interactions.presentation.apply(&mut scene);
++        // Handheld: fortress1's own script has no far plane; only the arrival
++        // flight sets one (see fortress::cinema::State::arrival_fog).
++        if let Some(f) = interactions
++            .fortress
++            .as_ref()
++            .filter(|_| !crate::sky::fortress_remaster())
++        {
++            let fog = f.state.cinema.arrival_fog();
++            scene.atmosphere.distance = fog.unwrap_or(Vec4::ZERO);
++            scene.set_sky_fog(fog.is_some());
++        }
+         if let Some(origin) = interactions.levels.iter().find_map(|s| s.ctl.sky_origin()) { scene.set_sky_origin(origin); }
+         let (mut mirror_extra, mut mirror_hide) = (Vec::new(), Vec::new());
+         for slot in &interactions.levels { let (extra, hide) = slot.ctl.reflection(); mirror_extra.extend(extra); mirror_hide.extend(hide); }
+@@ -2899,6 +2972,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if let Some(distance) = interactions.levels.iter().find_map(|s| s.ctl.fog_distance()) {
              scene.atmosphere.distance.w = distance;
          }
@@ -2338,7 +3862,7 @@ index bb66d3d..30667e0 100644
          clear_background(scene.atmosphere.background());
          let world_camera = Camera3D {
              position: camera,
-@@ -2915,6 +2953,14 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2915,6 +2989,14 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              ..Default::default()
          };
          set_camera(&world_camera);
@@ -2353,7 +3877,7 @@ index bb66d3d..30667e0 100644
          let mut transforms = interactions.transforms();
          transforms.extend(scene.world.traversal.transforms(&player));
          let rope_hand = interactions
-@@ -2952,13 +2998,16 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2952,13 +3034,16 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          for slot in &interactions.levels { lights.extend(slot.ctl.lights()); }
          scene.prepare_camera_portals(&world_camera, environment_clock, fullbright, &transforms);
          crate::lighting::select(lights, camera, &scene.world);
@@ -2370,12 +3894,13 @@ index bb66d3d..30667e0 100644
          if show_alice && stats.invisible <= 0. {
              crate::lighting::shadow(&scene.world, player.feet, 22.);
          }
-@@ -2972,9 +3021,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2972,9 +3057,13 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              &scene.atmosphere,
              fullbright,
          );
 +        profile_phases.mark("p09b_alice_npcs");
          level_art.story_pose(&story);
++        level_art.cheshire_watch(&hints, dt, player.eye());
          level_art.draw(&interactions, &hints, &scene.atmosphere, camera, fullbright);
 +        profile_phases.mark("p09c1_level_art");
          impacts.draw(camera);
@@ -2383,7 +3908,7 @@ index bb66d3d..30667e0 100644
          power_art.draw(
              &pickups,
              &stats,
-@@ -2983,6 +3035,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -2983,6 +3072,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              camera,
              pickup_clock,
          );
@@ -2391,7 +3916,15 @@ index bb66d3d..30667e0 100644
          {
              scene.draw_with_particles(
                  camera,
-@@ -3030,7 +3083,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3022,6 +3112,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+                     eye: player.eye(),
+                     direction,
+                     weapon: can_aim.then(|| stats.equipped()).flatten(),
++                    shots: Some(alice.shots()),
+                 },
+                 if active { dt } else { 0. },
+                 camera,
+@@ -3030,7 +3121,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
              hud.draw_pickups(&pickups, &stats, camera, pickup_clock);
          }
          crate::lighting::flares(camera, (target - camera).normalize_or_zero());
@@ -2401,7 +3934,7 @@ index bb66d3d..30667e0 100644
          if !third_person
              && !pand_cinematic
              && !flying
-@@ -3044,6 +3099,24 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3044,6 +3137,24 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if saves_enabled {
              save_frame.update();
          }
@@ -2426,7 +3959,7 @@ index bb66d3d..30667e0 100644
          set_default_camera();
          if active {
              use crate::interaction::friendly::{use_owner, UseOwner};
-@@ -3390,6 +3463,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3390,6 +3501,7 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                  }
              }
          }
@@ -2434,7 +3967,7 @@ index bb66d3d..30667e0 100644
          if !active { frame_profile.cancel(); }
          drop(frame_profile);
          frame += 1;
-@@ -3409,7 +3483,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
+@@ -3409,7 +3521,19 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
          if context_before != (menu, inventory_menu, console.open, paused) {
              input.suppress();
          }
@@ -2577,10 +4110,480 @@ index 54977a5..0b38c65 100644
          Ok(())
      }
 diff --git a/src/village/cinema.rs b/src/village/cinema.rs
-index e190e3f..5fb8cbc 100644
+index e190e3f..2cbbf3a 100644
 --- a/src/village/cinema.rs
 +++ b/src/village/cinema.rs
-@@ -702,6 +702,13 @@ impl Cinema {
+@@ -25,6 +25,12 @@ const GNOMES: [&str; 4] = [
+     "Torchgnome4_Dialog",
+ ];
+ const CAST: [&str; 4] = ["torchgnome2", "torchgnome1", "torchgnome3", "torchgnome4"];
++/// Handheld: each Gnome scene opens like the original: cam_fadeout( .5 ) to
++/// white over the gameplay view and wait( .5 ) before the cut and first line.
++const FADE_LEAD: f32 = 0.5;
++/// Handheld: gameplay continues this long after the trigger before the scene
++/// (Torchgnome3_Dialog_part2 starts with wait( 1.5 )).
++const FREE_LEAD: [f32; 4] = [0., 0., 1.5, 0.];
+ const ALICE: &[&str] = &[
+     "death_falling2_silent",
+     "jump_falling2",
+@@ -54,6 +60,7 @@ const CAT: &[&str] = &[
+     "sit_idle1",
+     "sit_idle2",
+     "sit_talk1",
++    "sit_talk2",
+     "sit_talk3",
+     "sit_smile_open",
+     "sit_smile_shut",
+@@ -86,19 +93,40 @@ pub struct State {
+     pub shot_time: f32,
+     pub done: BTreeSet<String>,
+     pub home: Option<Vec3>,
++    /// Handheld: the clock of the beat before this one, so an animation, a
++    /// camera path or a performer continues across beats as in the original.
++    #[serde(default)]
++    pub prior: f32,
++    /// Handheld: how long a triggered Gnome scene has waited before its
++    /// cinematic starts (Torchgnome3_Dialog_part2's wait( 1.5 )). Not saved.
++    #[serde(skip)]
++    pub wait: f32,
++    /// Handheld: time left in the current line and its pause (from Story).
++    #[serde(skip)]
++    pub remaining: f32,
++    /// Handheld: seconds left of the white fade back into play (every
++    /// original village scene ends with cam_fadein(.5) in white).
++    #[serde(default)]
++    pub exit: f32,
+ }
+ fn is_false(v: &bool) -> bool {
+     !v
+ }
+ impl State {
+     fn start(&mut self, beat: Beat) {
++        crate::timeline::event("scene", &format!("village {beat:?}"));
+         self.beat = Some(beat);
+         self.time = 0.;
+         self.shot_time = 0.;
+     }
++    /// Handheld: start `beat`, remembering how long the previous one ran.
++    fn follow(&mut self, beat: Beat) {
++        self.prior = self.time;
++        self.start(beat);
++    }
+     pub fn validate(&self) -> Result<()> {
+         ensure!(
+-            [self.time, self.line_time, self.shot_time]
++            [self.time, self.line_time, self.shot_time, self.prior, self.exit]
+                 .iter()
+                 .all(|v| v.is_finite() && (0. ..=1e6).contains(v))
+                 && self.line < 32
+@@ -129,6 +157,13 @@ pub struct Cinema {
+ fn fraction(t: f32, d: f32) -> f32 {
+     (t / d).clamp(0., 1.)
+ }
++/// Handheld: the original Rabbit turns toward each node before running to
++/// it (runto_pathnode). This rate reproduces its legs in the running original
++/// (1.6 s and 1.1 s, against about 1 s each of straight running).
++const RABBIT_TURN: f32 = 320.;
++fn turn(from: f32, to: f32) -> f32 {
++    (to - from + 540.).rem_euclid(360.) - 180.
++}
+ fn pose(at: Vec3, yaw: f32) -> Transform {
+     Transform {
+         translation: at,
+@@ -204,6 +239,7 @@ impl Cinema {
+             "climb_cat_node",
+             "exit_cat_node",
+             "essence_cat",
++            "bridge_cat",
+         ] {
+             ensure!(
+                 points.contains_key(name),
+@@ -231,7 +267,11 @@ impl Cinema {
+                     &assets.read(&format!("{}/{file}", def.path))?,
+                     rig.bones.len(),
+                 )?;
+-                durations.insert(format!("{model}/{clip}"), a.duration());
++                // Handheld: these lengths schedule `anim(); waitfor()` chains.
++                // The original resumes a waiting script when the clip reaches
++                // its last frame, one frame before its full length (TG4's
++                // talkbegin, talk2, talk1 take 6.3 s there, not 6.45 s).
++                durations.insert(format!("{model}/{clip}"), a.duration() - a.frame_time);
+                 speeds.insert(
+                     format!("{model}/{clip}"),
+                     a.distance / a.duration() * def.scale,
+@@ -326,11 +366,91 @@ impl Cinema {
+             _ => Some("entry"),
+         }
+     }
+-    fn cat_prelude(&self) -> f32 {
++    /// When the introduction's Cat starts walking (Cat beat clock).
++    fn cat_begin(&self) -> f32 {
+         2. + self.duration("c_cheshire", "sit_smile_open")
+             + self.duration("c_cheshire", "sit_smile_shut")
+             + self.duration("c_cheshire", "sit_2walk")
+-            + 1.6
++    }
++    /// Alice starts walking, the dialogue camera cuts in and the dialogue
++    /// thread starts, 1.6 s after the Cat's walk begins.
++    fn cat_prelude(&self) -> f32 {
++        self.cat_begin() + 1.6
++    }
++    fn cat_walk(&self) -> f32 {
++        self.cat_start.distance(self.at("cat_start_pos1")) / 75.
++    }
++    /// The Cat reaches its seat. Gvillage_RabbitHole_Start then waits 5 s
++    /// (the camera resumes), 25 s more (the Cat fades), 3 s and a 0.5 s fade.
++    fn cat_arrival(&self) -> f32 {
++        self.cat_begin() + self.cat_walk()
++    }
++    /// Introduction clock: the Cat beat's time, continued through IntroEnd.
++    fn intro_time(&self) -> f32 {
++        if self.state.beat == Some(Beat::IntroEnd) {
++            self.state.prior + self.state.time
++        } else {
++            self.state.time
++        }
++    }
++    /// Gvillage_Cat_Start_Anims after the Cat sits down (from its arrival).
++    fn intro_cat_clip(&self, since: f32) -> (&'static str, f32, bool) {
++        let (clip, time, looping) = self.acting(
++            "c_cheshire",
++            since,
++            &[
++                ("sit_idle1", Some(11.)),
++                ("sit_idle2", None),
++                ("sit_talk3", None),
++                ("sit_talk1", None),
++                ("sit_idle2", Some(8.)),
++                ("sit_talk3", None),
++                ("sit_smile_open", None),
++                ("sit_smile_shut", None),
++            ],
++        );
++        (if clip == "idle" { "sit_idle1" } else { clip }, time, looping)
++    }
++    /// Alice_Start_Anims, from the introduction clock.
++    fn intro_alice(&self, t: f32) -> (&'static str, f32, bool, Transform, f32) {
++        if t < self.cat_prelude() {
++            // Still the "ready" stance set when the camera reached the
++            // landing; `prior` holds how long it had played by this beat.
++            return ("ready", self.state_ready(t), true, self.points["alice_cat_talk1"], 1.);
++        }
++        let walk = t - self.cat_prelude();
++        let duration = (self.at("alice_cat_talk2") - self.at("alice_cat_talk1")).length() / 60.;
++        if walk < duration {
++            (
++                "walk",
++                walk,
++                true,
++                self.travel("alice_cat_talk1", "alice_cat_talk2", walk, 60.),
++                1.,
++            )
++        } else {
++            let (clip, time, looping) = self.acting(
++                "alice",
++                walk - duration,
++                &[
++                    ("idle_base_02_2_stand", None),
++                    (
++                        "idle_stand",
++                        Some(self.duration("alice", "idle_stand") + 8.),
++                    ),
++                    ("idle_stand_rocktoes", None),
++                ],
++            );
++            (clip, time, looping, self.points["alice_cat_talk2"], 1.)
++        }
++    }
++    /// How long Alice's "ready" stance has played, at Cat-beat time `t`.
++    fn state_ready(&self, t: f32) -> f32 {
++        if self.state.beat == Some(Beat::IntroEnd) {
++            t
++        } else {
++            self.state.prior + t
++        }
+     }
+     fn acting(
+         &self,
+@@ -356,8 +476,21 @@ impl Cinema {
+         )
+     }
+     pub fn prepare_story(&self, story: &mut Story) -> bool {
++        // A triggered Gnome scene keeps its first line until the lead-in ends.
++        if self.state.beat.is_none()
++            && GNOMES
++                .iter()
++                .any(|id| !self.state.done.contains(*id) && story.sequence_pending(id) && story.progress(id).is_none())
++        {
++            return false;
++        }
+         story.line_limit = if matches!(self.state.beat, Some(Beat::Fall | Beat::Rabbit)) {
+             Some(0)
++        } else if self.state.beat == Some(Beat::Gnome(0))
++            || (self.state.beat == Some(Beat::Retreat) && self.state.time < 4.)
++        {
++            // Handheld: the Bridge Cat speaks 4 s after the Gnome runs off.
++            Some(2)
+         } else if self.state.beat == Some(Beat::Gnome(1)) {
+             Some(3)
+         } else if self.state.beat == Some(Beat::Essence) && self.state.time < 11.5 {
+@@ -369,8 +502,10 @@ impl Cinema {
+             Some(Beat::Fall) => self.state.time >= 9.,
+             Some(Beat::Rabbit) => false,
+             Some(Beat::Knife) => self.state.time >= 2.,
+-            Some(Beat::Cat) => self.state.time >= self.cat_prelude(),
++            // Gvillage_Start_Dialog waits 1 s before Alice's first line.
++            Some(Beat::Cat) => self.state.time >= self.cat_prelude() + 1.,
+             Some(Beat::Essence) => self.state.time >= 0.5,
++            Some(Beat::Gnome(_)) => self.state.time >= 0.,
+             _ => true,
+         }
+     }
+@@ -387,16 +522,25 @@ impl Cinema {
+         }
+ 
+         if self.state.beat.is_none() {
+-            for (i, id) in GNOMES.iter().enumerate() {
+-                if !self.state.done.contains(*id) && story.progress(id).is_some() {
++            let pending = GNOMES
++                .iter()
++                .position(|id| !self.state.done.contains(*id) && story.sequence_pending(id));
++            match pending {
++                Some(i) if self.state.wait >= FREE_LEAD[i] || story.progress(GNOMES[i]).is_some() => {
+                     self.state.home = None;
+                     self.state.line = 0;
+                     self.state.line_time = 0.;
++                    self.state.wait = 0.;
+                     self.state.start(Beat::Gnome(i as u8));
+-                    break;
++                    if story.progress(GNOMES[i]).is_none() {
++                        self.state.time = -FADE_LEAD;
++                    }
+                 }
++                Some(_) => {}
++                None => self.state.wait = 0.,
+             }
+         }
++        self.state.remaining = story.remaining().unwrap_or(0.);
+         if let Some(id) = self.scene_id() {
+             if let Some((line, time)) = story.progress(id) {
+                 let shot = |line: usize| match self.state.beat {
+@@ -412,10 +556,20 @@ impl Cinema {
+             }
+         }
+         if self.state.beat == Some(Beat::Fall) && self.state.time >= 9. && story.line_finished() {
+-            self.state.start(Beat::Rabbit);
++            // `prior` becomes how long the "ready" stance (from 8.5 s) has played.
++            self.state.follow(Beat::Rabbit);
++            self.state.prior -= 8.5;
++        }
++        // Handheld: the Gnome runs off after his last line; the sequence
++        // continues with the Bridge Cat (Torchgnome1_Dialog calls
++        // Bridge_Cat_Thread before its own fade).
++        if self.state.beat == Some(Beat::Gnome(0)) && self.state.line == 2 && story.line_finished() {
++            self.state.follow(Beat::Retreat);
+         }
+         if self.state.beat == Some(Beat::Gnome(1)) && self.state.line == 3 && story.line_finished() {
++            let shot = self.state.shot_time;
+             self.state.start(Beat::Essence);
++            self.state.prior = shot;
+         }
+     }
+     pub fn completed(&mut self, id: &str) {
+@@ -423,10 +577,14 @@ impl Cinema {
+             return;
+         }
+         match self.state.beat {
+-            Some(Beat::Cat) => self.state.start(Beat::IntroEnd),
+-            Some(Beat::Gnome(0)) => self.state.start(Beat::Retreat),
+-            Some(Beat::Knife) => self.state.start(Beat::KnifeEnd),
++            // Handheld: the introduction ends on its own clock (cat_arrival).
++            Some(Beat::Cat) => {}
++            Some(Beat::Gnome(0)) => self.state.follow(Beat::Retreat),
++            Some(Beat::Retreat) => self.state.follow(Beat::End(0)),
++            Some(Beat::Knife) => self.state.follow(Beat::KnifeEnd),
+             Some(Beat::Essence) => self.state.start(Beat::End(1)),
++            // Handheld: TG4's camera keeps following its path to the fade.
++            Some(Beat::Gnome(3)) => self.state.follow(Beat::End(3)),
+             Some(Beat::Gnome(i)) => self.state.start(Beat::End(i)),
+             _ => {}
+         }
+@@ -441,6 +599,7 @@ impl Cinema {
+         self.state.done.insert(id.into());
+         self.state.beat = None;
+         self.state.time = 0.;
++        self.state.exit = 0.5;
+         Ok(())
+     }
+     fn exit_pose(&self, id: &str) -> Transform {
+@@ -464,6 +623,12 @@ impl Cinema {
+         Ok(true)
+     }
+     pub fn advance(&mut self, dt: f32, player: &mut Player, world: &World) -> Result<()> {
++        if dt > 0. {
++            self.state.exit = (self.state.exit - dt).max(0.);
++        }
++        if dt > 0. && self.state.beat.is_none() {
++            self.state.wait += dt;
++        }
+         if dt <= 0. || !self.active() {
+             return Ok(());
+         }
+@@ -475,24 +640,21 @@ impl Cinema {
+         match self.state.beat {
+             Some(Beat::KnifeEnd) if self.state.time >= 5. => self.state.start(Beat::Shrink),
+             Some(Beat::Rabbit) if self.state.time >= self.rabbit_duration() => {
+-                self.state.start(Beat::Cat)
++                let ready = self.state.prior + self.state.time;
++                self.state.start(Beat::Cat);
++                self.state.prior = ready;
++            }
++            Some(Beat::Cat) if self.state.time >= self.cat_arrival() + 30. => {
++                self.state.follow(Beat::IntroEnd)
+             }
+             Some(Beat::IntroEnd) if self.state.time >= 3.5 => self.finish(player, world)?,
+-            Some(Beat::End(_)) if self.state.time >= 0.5 => self.finish(player, world)?,
+-            Some(Beat::Retreat)
+-                if self.state.time
+-                    >= 0.5
+-                        + self
+-                            .at("torchgnome2_talk_pos1")
+-                            .distance(self.at("torchgnome2_pos1"))
+-                            / self.speeds["c_torchgnome/run"] =>
+-            {
++            Some(Beat::End(i)) if self.state.time >= Self::end_length(i) => {
+                 self.finish(player, world)?
+             }
+             Some(Beat::Shrink) if self.state.time >= 5.5 => self.finish(player, world)?,
+             _ => {}
+         }
+-        if let Some(Beat::Gnome(i)) = self.state.beat {
++        if let Some(Beat::Gnome(i)) = self.state.beat.filter(|_| !self.leading()) {
+             let node = if i == 2 && self.state.line >= 6 {
+                 "alice_tg4_cat2"
+             } else {
+@@ -511,10 +673,46 @@ impl Cinema {
+         }
+         Ok(())
+     }
++    /// Handheld: each Gnome scene's tail after its last line, from the
++    /// original: TG1 Bridge Cat fade 2 s + 0.5 s; TG2 0.5 s; TG3 part 2
++    /// wait 1 s + 0.5 s; TG4 wait 2.5 s + 0.5 s. The white fade-out is the
++    /// final 0.5 s of each.
++    fn end_length(i: u8) -> f32 {
++        match i {
++            0 => 2.5,
++            2 => 1.5,
++            3 => 3.,
++            _ => 0.5,
++        }
++    }
++    fn retreat_run(&self) -> f32 {
++        self.at("torchgnome2_talk_pos1")
++            .distance(self.at("torchgnome2_pos1"))
++            / self.speeds["c_torchgnome/run"]
++    }
++    /// The Rabbit's facing at its first node and along each leg, in degrees.
++    fn rabbit_yaws(&self) -> [f32; 3] {
++        let dir = |a: &str, b: &str| {
++            let d = self.at(b) - self.at(a);
++            d.y.atan2(d.x).to_degrees()
++        };
++        [
++            self.points["rabbit_pos1"].rotation.to_euler(EulerRot::ZYX).0.to_degrees(),
++            dir("rabbit_pos1", "rabbit_pos2"),
++            dir("rabbit_pos2", "rabbit_pos3"),
++        ]
++    }
++    /// (turn, run) seconds of each leg.
++    fn rabbit_legs(&self) -> [(f32, f32); 2] {
++        let speed = self.speeds["c_whiterabbit/run"];
++        let [y0, y1, y2] = self.rabbit_yaws();
++        [
++            (turn(y0, y1).abs() / RABBIT_TURN, self.at("rabbit_pos1").distance(self.at("rabbit_pos2")) / speed),
++            (turn(y1, y2).abs() / RABBIT_TURN, self.at("rabbit_pos2").distance(self.at("rabbit_pos3")) / speed),
++        ]
++    }
+     fn rabbit_duration(&self) -> f32 {
+-        ((self.at("rabbit_pos2") - self.at("rabbit_pos1")).length()
+-            + (self.at("rabbit_pos3") - self.at("rabbit_pos2")).length())
+-            / self.speeds["c_whiterabbit/run"]
++        self.rabbit_legs().iter().map(|(t, r)| t + r).sum()
+     }
+     fn travel(&self, a: &str, b: &str, t: f32, speed: f32) -> Transform {
+         let from = self.at(a);
+@@ -577,34 +775,10 @@ impl Cinema {
+                 pose(self.at("alice_cat_talk1"), 270.),
+                 1.,
+             ),
+-            Beat::Cat => {
+-                let walk = (t - self.cat_prelude() + 1.6).max(0.);
+-                let duration =
+-                    (self.at("alice_cat_talk2") - self.at("alice_cat_talk1")).length() / 60.;
+-                if walk < duration {
+-                    (
+-                        "walk",
+-                        walk,
+-                        true,
+-                        self.travel("alice_cat_talk1", "alice_cat_talk2", walk, 60.),
+-                        1.,
+-                    )
+-                } else {
+-                    let (clip, time, looping) = self.acting(
+-                        "alice",
+-                        walk - duration,
+-                        &[
+-                            ("idle_base_02_2_stand", None),
+-                            (
+-                                "idle_stand",
+-                                Some(self.duration("alice", "idle_stand") + 8.),
+-                            ),
+-                            ("idle_stand_rocktoes", None),
+-                        ],
+-                    );
+-                    (clip, time, looping, self.points["alice_cat_talk2"], 1.)
+-                }
+-            }
++            // Handheld: Alice keeps her "ready" stance until Alice_Start_Anims
++            // starts, at the end of `cat_prelude`, and continues it through
++            // the end of the scene.
++            Beat::Cat | Beat::IntroEnd => self.intro_alice(self.intro_time()),
+             Beat::Gnome(i) | Beat::End(i) => {
+                 let name = if i == 2 && self.state.line >= 6 {
+                     "alice_tg4_cat2"
+@@ -683,10 +857,14 @@ impl Cinema {
+             // This is a Rabbit cutaway. Alice remains where she picked up the
+             // Blade; the original script's warp to the Gnome marker is disabled.
+             Beat::Shrink => ("idle_stand", t, true, self.points["alice_knife_node"], 1.),
+-            Beat::IntroEnd => ("idle_stand", t, true, self.points["alice_cat_talk2"], 1.),
++            // Fall (from 8.5 s) and Rabbit: the "ready" stance keeps playing.
+             _ => (
+                 "ready",
+-                (t - 8.5).max(0.),
++                if beat == Beat::Rabbit {
++                    self.state.prior + t
++                } else {
++                    (t - 8.5).max(0.)
++                },
+                 true,
+                 self.points["alice_cat_talk1"],
+                 1.,
+@@ -694,7 +872,14 @@ impl Cinema {
+         }
+     }
+ 
++    /// Handheld: a Gnome scene's lead-in, still on the gameplay view.
++    fn leading(&self) -> bool {
++        matches!(self.state.beat, Some(Beat::Gnome(_))) && self.state.time < 0.
++    }
+     pub fn camera(&self) -> Option<Camera> {
++        if self.leading() {
++            return None;
++        }
+         let s = &self.state;
+         let t = s.time;
+         let (name, time) = match s.beat? {
+@@ -702,16 +887,27 @@ impl Cinema {
              Beat::Fall if t < 8.5 => ("gvillage_start_p2", t - 4.),
              Beat::Fall => ("gvillage_start_p3", 0.),
              Beat::Rabbit => ("gvillage_start_p3", (t - 0.5).max(0.)),
@@ -2591,9 +4594,347 @@ index e190e3f..5fb8cbc 100644
 +                "gvillage_start_p3",
 +                (self.rabbit_duration() - 0.5 + t).max(0.),
 +            ),
++            // Handheld: the dialogue camera holds from its cut and resumes
++            // 5 s after the Cat sits down ($dialog_watch1.continue()).
              Beat::Cat | Beat::IntroEnd => (
                  "gvillage_start_p4",
-                 if s.beat == Some(Beat::Cat) {
+-                if s.beat == Some(Beat::Cat) {
+-                    (t - self.cat_prelude() - 5.).max(0.)
+-                } else {
+-                    30.
+-                },
++                (self.intro_time() - self.cat_arrival() - 5.).max(0.),
+             ),
+-            Beat::Gnome(0) | Beat::Retreat => ("gvillage_tg1_path1", t),
+-            Beat::Essence => ("gvillage_metap2", (t - 0.5).max(0.)),
++            // Handheld: one continuous path from the first line to the end.
++            Beat::Gnome(0) => ("gvillage_tg1_path1", t),
++            Beat::Retreat => ("gvillage_tg1_path1", s.prior + t),
++            Beat::End(0) => ("gvillage_tg1_path1", 1000.),
++            // Handheld: the TG2 shot runs on under the white fade; the cut
++            // to the Essence Cat comes with cuecamera after wait( .5 ).
++            Beat::Essence if t < 0.5 => ("gvillage_tg2p2", s.prior + t),
++            Beat::Essence => ("gvillage_metap2", t - 0.5),
+             Beat::End(1) if s.line == 4 => ("gvillage_metap2", 11. + t),
+             Beat::Gnome(1) | Beat::End(1) => (
+                 if s.line == 0 {
+@@ -729,15 +925,24 @@ impl Cinema {
+                 },
+                 if s.line < 3 { 0. } else { s.shot_time },
+             ),
+-            Beat::Gnome(_) | Beat::End(_) => ("gvillage_tg4_p1", t),
++            Beat::Gnome(_) => ("gvillage_tg4_p1", t),
++            Beat::End(_) => ("gvillage_tg4_p1", s.prior + t),
+             Beat::Knife => ("gvillage_jdm2", t),
+-            Beat::KnifeEnd => ("gvillage_jdm3", (t - 1.).max(0.)),
++            // Handheld: the Blade shot runs on for 1 s before the cut.
++            Beat::KnifeEnd if t < 1. => ("gvillage_jdm2", s.prior + t),
++            Beat::KnifeEnd => ("gvillage_jdm3", t - 1.),
+             Beat::Shrink => ("gvillage_shrink_p1", (t - 1.5).max(0.)),
+         };
+         Some(self.tracks[name].sample(time))
+     }
+     pub fn fade(&self) -> (Color, f32) {
+         let t = self.state.time;
++        // Handheld: the original fades back in from white after each scene.
++        if self.state.beat.is_none() {
++            return (WHITE, (self.state.exit / 0.5).clamp(0., 1.));
++        }
++        // Handheld: and fades out to white during each scene's last 0.5 s.
++        let out = |length: f32| ((t - (length - 0.5)) / 0.5).clamp(0., 1.);
+         if self.state.beat == Some(Beat::Fall) {
+             (BLACK, (1. - t / 3.).clamp(0., 1.))
+         } else {
+@@ -746,6 +951,17 @@ impl Cinema {
+                 match self.state.beat {
+                     Some(Beat::Essence) => if t < 0.5 { t / 0.5 } else { (1. - (t - 0.5) / 0.5).max(0.) },
+                     Some(Beat::End(1)) if self.state.line == 4 => (t / 0.5).min(1.),
++                    Some(Beat::End(i)) => out(Self::end_length(i)),
++                    Some(Beat::IntroEnd) => out(3.5),
++                    Some(Beat::Shrink) => out(5.5),
++                    Some(Beat::Gnome(_)) if t < 0. => ((t + FADE_LEAD) / FADE_LEAD).clamp(0., 1.),
++                    // TG3: cam_fadeout( .5 ) after gt3003, cut, cam_fadein( .5 ).
++                    Some(Beat::Gnome(2)) if self.state.line == 5 => {
++                        ((0.5 - self.state.remaining) / 0.5).clamp(0., 1.)
++                    }
++                    Some(Beat::Gnome(2)) if self.state.line == 6 && self.state.line_time < 0.5 => {
++                        1. - self.state.line_time / 0.5
++                    }
+                     Some(Beat::Gnome(_) | Beat::Knife) => (1. - t / 0.5).clamp(0., 1.),
+                     _ => 0.,
+                 },
+@@ -762,6 +978,7 @@ impl Cinema {
+     pub fn apply_npcs(&self, npcs: &mut crate::npc::Npcs) {
+         let mut hidden = vec!["rabbit_actor1", "cat_hole1", "knife_cat"];
+         match self.state.beat {
++            Some(Beat::Gnome(_)) if self.leading() => {}
+             Some(Beat::Gnome(i) | Beat::End(i)) => {
+                 hidden.push(CAST[i as usize]);
+                 if i == 2 && self.state.line >= 6 {
+@@ -840,6 +1057,20 @@ impl Cinema {
+                 }),
+                 cues: &[(0., "sound/character/cheshire_cat/disappear.wav")],
+             }),
++            Some(Beat::Retreat) => clocks.push(Clock {
++                key: "village-bridge-cat",
++                time: s.time,
++                period: None,
++                origin: self.at("bridge_cat"),
++                cues: &[(3., "sound/character/cheshire_cat/appear.wav")],
++            }),
++            Some(Beat::End(0)) => clocks.push(Clock {
++                key: "village-bridge-cat-gone",
++                time: s.time,
++                period: None,
++                origin: self.at("bridge_cat"),
++                cues: &[(0., "sound/character/cheshire_cat/disappear.wav")],
++            }),
+             Some(Beat::Rabbit | Beat::Shrink) => clocks.push(Clock {
+                 key: "village-rabbit-run",
+                 time: s.time,
+@@ -857,11 +1088,17 @@ impl Cinema {
+         let s = &self.state;
+         let speed = self.speeds["c_whiterabbit/run"];
+         if s.beat == Some(Beat::Rabbit) {
+-            let first = (self.at("rabbit_pos2") - self.at("rabbit_pos1")).length() / speed;
+-            if s.time < first {
+-                self.travel("rabbit_pos1", "rabbit_pos2", s.time, speed)
++            let [(t1, r1), (t2, _)] = self.rabbit_legs();
++            let [y0, y1, y2] = self.rabbit_yaws();
++            let t = s.time;
++            if t < t1 {
++                pose(self.at("rabbit_pos1"), y0 + turn(y0, y1) * fraction(t, t1))
++            } else if t < t1 + r1 {
++                self.travel("rabbit_pos1", "rabbit_pos2", t - t1, speed)
++            } else if t < t1 + r1 + t2 {
++                pose(self.at("rabbit_pos2"), y1 + turn(y1, y2) * fraction(t - t1 - r1, t2))
+             } else {
+-                self.travel("rabbit_pos2", "rabbit_pos3", s.time - first, speed)
++                self.travel("rabbit_pos2", "rabbit_pos3", t - t1 - r1 - t2, speed)
+             }
+         } else if s.beat == Some(Beat::Shrink) {
+             self.travel(
+@@ -1201,11 +1438,21 @@ impl Art {
+             material: crate::character::skin_material()?,
+         })
+     }
++    /// Handheld: every village Cat has "headwatch" (or watchenemy) on Alice
++    /// in the original; only its head turns, its body keeps its marker.
++    fn watch_cat(&mut self, at: Transform, eye: Vec3) {
++        let mut watch = crate::facial::Watch::default();
++        watch.update(
++            10.,
++            Some(at.rotation.conjugate() * (eye - (at.translation + Vec3::Z * 32.))),
++        );
++        self.cat.watch(watch);
++    }
+     pub fn story_pose(&mut self, story: &Story) {
+         self.alice.mouth(story.mouth(&["fakeplayer", "player"]));
+         self.rabbit.mouth(story.mouth(&["rabbit_actor1"]));
+         self.cat
+-            .mouth(story.mouth(&["cat_hole1", "cat_shrink1", "knife_cat", "essence_cat"]));
++            .mouth(story.mouth(&["cat_hole1", "cat_shrink1", "knife_cat", "essence_cat", "bridge_cat"]));
+         for (g, name) in self.gnomes.iter_mut().zip(CAST) {
+             g.mouth(story.mouth(&[name]));
+         }
+@@ -1243,18 +1490,22 @@ impl Art {
+                 fullbright,
+             );
+         }
+-        if let Some(beat) = s.beat {
++        // Handheld: during a Gnome scene's lead-in the world is still the gameplay one.
++        if let Some(beat) = s.beat.filter(|_| !c.leading()) {
+             let (clip, time, looping, at, scale) = c.alice_pose(beat);
+             self.alice.draw(clip, time, looping, at, scale, fullbright);
++            let alice_eye = at.translation + Vec3::Z * 60. * scale;
+             if matches!(beat, Beat::Knife | Beat::KnifeEnd | Beat::Shrink) {
+                 if let Some(tag) = self.alice.tag("tag_weapon", clip, time, at, 1.) {
+                     self.knife.draw_frame(tag, 1., fullbright, time, true);
+                 }
+             }
+             if beat == Beat::Knife || (beat == Beat::KnifeEnd && t < 2.) {
++                // knife_cat: "sit_idle1" throughout, with headwatch on Alice.
++                self.watch_cat(c.points["knife_cat"], alice_eye);
+                 self.cat.draw_dissolving(
+-                    "sit_talk1",
+-                    s.line_time,
++                    "sit_idle1",
++                    if beat == Beat::Knife { t } else { s.prior + t },
+                     true,
+                     c.points["knife_cat"],
+                     1.,
+@@ -1280,11 +1531,11 @@ impl Art {
+                     "torchgnome3_talk",
+                     "torchgnome4_talk",
+                 ][i];
+-                let at = if beat == Beat::Retreat {
++                let at = if beat == Beat::Retreat || beat == Beat::End(0) {
+                     c.travel(
+                         name,
+                         "torchgnome2_pos1",
+-                        (t - 0.5).max(0.),
++                        if beat == Beat::Retreat { (t - 0.5).max(0.) } else { 1e3 },
+                         c.speeds["c_torchgnome/run"],
+                     )
+                 } else {
+@@ -1292,9 +1543,12 @@ impl Art {
+                     let delta = at.translation - from;
+                     pose(from, delta.y.atan2(delta.x).to_degrees())
+                 };
+-                let (clip, time, looping) = if beat == Beat::Retreat {
++                let (clip, time, looping) = if beat == Beat::End(0) {
++                    ("idle", t, true)
++                } else if beat == Beat::Retreat {
+                     (
+-                        if t < 0.5 { "idle" } else { "run" },
++                        // Handheld: runto stops at the pathnode.
++                        if t < 0.5 || t - 0.5 >= c.retreat_run() { "idle" } else { "run" },
+                         (t - 0.5).max(0.),
+                         true,
+                     )
+@@ -1329,50 +1583,36 @@ impl Art {
+                 self.gnomes[i].draw(clip, time, looping, at, 1., fullbright);
+             }
+             if matches!(beat, Beat::Cat | Beat::IntroEnd) {
+-                let begin = 2.
+-                    + c.duration("c_cheshire", "sit_smile_open")
+-                    + c.duration("c_cheshire", "sit_smile_shut")
+-                    + c.duration("c_cheshire", "sit_2walk");
+-                let walk = (t - begin).max(0.);
+-                let duration = c.cat_start.distance(c.at("cat_start_pos1")) / 75.;
+-                let at = if beat == Beat::IntroEnd {
+-                    c.points["cat_start_pos1"]
+-                } else {
+-                    pose(
+-                        c.cat_start
+-                            .lerp(c.at("cat_start_pos1"), fraction(walk, duration)),
+-                        90.,
+-                    )
+-                };
+-                let (clip, time, looping) = if beat == Beat::IntroEnd || t < 2. {
+-                    ("sit_idle1", t, true)
+-                } else if t < 2. + c.duration("c_cheshire", "sit_smile_open") {
+-                    ("sit_smile_open", t - 2., false)
+-                } else if t < begin - c.duration("c_cheshire", "sit_2walk") {
+-                    (
+-                        "sit_smile_shut",
+-                        t - 2. - c.duration("c_cheshire", "sit_smile_open"),
+-                        false,
+-                    )
+-                } else if t < begin {
++                // Handheld: one introduction clock across both beats, and
++                // Gvillage_Cat_Start_Anims once the Cat sits down.
++                let it = c.intro_time();
++                let begin = c.cat_begin();
++                let walk = (it - begin).max(0.);
++                let duration = c.cat_walk();
++                let at = pose(
++                    c.cat_start
++                        .lerp(c.at("cat_start_pos1"), fraction(walk, duration)),
++                    90.,
++                );
++                let open = c.duration("c_cheshire", "sit_smile_open");
++                let (clip, time, looping) = if it < 2. {
++                    ("sit_idle1", it, true)
++                } else if it < 2. + open {
++                    ("sit_smile_open", it - 2., false)
++                } else if it < begin - c.duration("c_cheshire", "sit_2walk") {
++                    ("sit_smile_shut", it - 2. - open, false)
++                } else if it < begin {
+                     (
+                         "sit_2walk",
+-                        t - begin + c.duration("c_cheshire", "sit_2walk"),
++                        it - begin + c.duration("c_cheshire", "sit_2walk"),
+                         false,
+                     )
+                 } else if walk < duration {
+                     ("walk", walk, true)
+                 } else {
+-                    (
+-                        if s.line == 2 || s.line >= 4 {
+-                            "sit_talk3"
+-                        } else {
+-                            "sit_idle2"
+-                        },
+-                        s.line_time,
+-                        true,
+-                    )
++                    c.intro_cat_clip(walk - duration)
+                 };
++                self.watch_cat(at, alice_eye);
+                 self.cat.draw_dissolving(
+                     clip,
+                     time,
+@@ -1389,12 +1629,14 @@ impl Art {
+             } else if beat == Beat::Essence || (beat == Beat::End(1) && s.line == 4) {
+                 let age = if beat == Beat::Essence { (t - 0.5).max(0.) } else { 11. + t };
+                 let opacity = fraction(age, 2.) * (1. - fraction(age - 10., 2.));
++                self.watch_cat(c.points["essence_cat"], alice_eye);
+                 self.cat.draw_dissolving(
+                     if age < 6. { "sit_idle1" } else { "sit_smile_open" },
+                     if age < 6. { age } else { age - 6. }, age < 6.,
+                     c.points["essence_cat"], 1., fullbright, 1. - opacity,
+                 );
+             } else if beat == Beat::Gnome(2) && s.line >= 6 {
++                self.watch_cat(c.points["cat_tg3_talk"], alice_eye);
+                 self.cat.draw(
+                     if s.line == 7 {
+                         "sit_idle1"
+@@ -1407,7 +1649,39 @@ impl Art {
+                     1.,
+                     fullbright,
+                 );
++            } else if beat == Beat::End(2) {
++                // Handheld: the original fades $cat_hole1 here, not this Cat,
++                // so it stays until the scene's own white fade.
++                self.watch_cat(c.points["cat_tg3_talk"], alice_eye);
++                self.cat.draw("sit_idle1", t, true, c.points["cat_tg3_talk"], 1., fullbright);
++            }
++            if (beat == Beat::Retreat && t >= 3.) || beat == Beat::End(0) {
++                // Handheld: Bridge_Cat_Thread, which Torchgnome1_Dialog calls
++                // after the Gnome runs off: a 2 s fade-in at 3 s with
++                // Bridge_Cat_Anims, its line at 4 s, and a 2 s fade-out once
++                // the line and its 1 s wait are over.
++                let since = if beat == Beat::Retreat {
++                    t - 3.
++                } else {
++                    s.prior - 3. + t
++                };
++                let (clip, time, looping) = c.acting(
++                    "c_cheshire",
++                    since,
++                    &[("sit_idle1", Some(5.)), ("sit_talk2", None), ("sit_talk1", None)],
++                );
++                let clip = if clip == "idle" { "sit_idle1" } else { clip };
++                let opacity = if beat == Beat::Retreat {
++                    fraction(t - 3., 2.)
++                } else {
++                    1. - fraction(t, 2.)
++                };
++                let at = c.points["bridge_cat"];
++                self.watch_cat(at, alice_eye);
++                self.cat
++                    .draw_dissolving(clip, time, looping, at, 1., fullbright, 1. - opacity);
+             }
++            self.cat.watch(Default::default());
+         }
+         gl_use_default_material();
+     }
+diff --git a/src/village/cinema/gnome3.rs b/src/village/cinema/gnome3.rs
+index ca4b0b8..02b6928 100644
+--- a/src/village/cinema/gnome3.rs
++++ b/src/village/cinema/gnome3.rs
+@@ -2,7 +2,9 @@
+ //! Reference waits are reconstructed from local assets, never from frame counts.
+ use super::*;
+ 
+-pub const PAUSES: [f32; 6] = [1., 1., 1., 0.2, 1., 0.2];
++/// After gt3003: waitForDialog( .2 ), then cam_fadeout( .5 ) and wait( .5 )
++/// before the cut to the Cat.
++pub const PAUSES: [f32; 6] = [1., 1., 1., 0.2, 1., 0.7];
+ 
+ pub(super) fn line_starts(assets: &mut Assets) -> Result<[f32; 6]> {
+     let mut starts = [0.; 6];
 diff --git a/src/weapons.rs b/src/weapons.rs
 index 5283aca..dcc3036 100644
 --- a/src/weapons.rs
