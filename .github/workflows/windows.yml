@@ -2,6 +2,8 @@ name: Windows checks
 
 on:
   push:
+    # The handheld branch has its own ARM64 workflow.
+    branches-ignore: [handheld]
   pull_request:
   workflow_dispatch:
 

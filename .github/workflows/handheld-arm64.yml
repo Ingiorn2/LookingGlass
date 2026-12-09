@@ -1,10 +1,17 @@
 # Builds Looking Glass for ARM Linux handhelds (muOS, Knulli, ROCKNIX...) and
 # packs it as a PortMaster port. Runs on GitHub's free ARM machines, which only
-# work in public repositories. Start it from the Actions tab ("Run workflow").
+# work in public repositories. Runs on every push to the handheld branch and can
+# also be started from the Actions tab ("Run workflow").
 name: Handheld build (ARM64 Linux)
 
 on:
+  push:
+    branches: [handheld]
   workflow_dispatch:
+
+concurrency:
+  group: handheld-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -23,20 +30,15 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             ca-certificates curl git build-essential pkg-config perl make \
-            libasound2-dev zip binutils
+            libasound2-dev zip binutils zstd
 
       - uses: actions/checkout@v4
-
-      - name: Apply handheld changes
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          git apply handheld/handheld.patch
-          git diff --stat
 
       - name: Use patched miniquad and macroquad
         # miniquad: buffer updates without driver copies, GPU traffic counters.
         # macroquad: 64 instead of 32 shader pipeline slots.
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           mkdir -p vendor
           curl -sSfL https://static.crates.io/crates/miniquad/miniquad-0.4.8.crate | tar xz -C vendor
           mv vendor/miniquad-0.4.8 vendor/miniquad
@@ -57,8 +59,17 @@ jobs:
             | sh -s -- -y --profile minimal --default-toolchain stable
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 
+      - name: Cache cargo registry and target
+        # Keyed on Cargo.lock/Cargo.toml and the toolchain; an unchanged
+        # dependency set reuses compiled crates, so only the game is rebuilt.
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: handheld-aarch64
+          cache-on-failure: true
+
       - name: Build
-        # No --locked: the patch adds the vendored OpenSSL crate to Cargo.lock.
+        # No --locked: the vendored OpenSSL crate and the [patch.crates-io] entries
+        # are not in the committed Cargo.lock.
         run: cargo build --release
 
       - name: Show what the binary needs from the system
