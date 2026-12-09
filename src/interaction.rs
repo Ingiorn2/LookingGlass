@@ -1048,9 +1048,11 @@ impl Interactions {
     ) -> Result<()> {
         let _profile = crate::frame_profile::span("movers");
         if let Some(d) = &mut self.duchess {
+            let _mv = crate::frame_profile::part("mv_duchess");
             d.advance(dt, map, world, player)?;
         }
         if let Some(p) = &mut self.pandemonium {
+            let _mv = crate::frame_profile::part("mv_pandemonium");
             let fixed = self
                 .doors
                 .iter()
@@ -1060,6 +1062,7 @@ impl Interactions {
             p.advance(dt, map, world, player, &fixed)?;
         }
         if let Some(p) = &mut self.pool {
+            let _mv = crate::frame_profile::part("mv_pool");
             let fixed = self
                 .doors
                 .iter()
@@ -1069,6 +1072,7 @@ impl Interactions {
             p.advance(dt, map, world, player, &fixed)?;
         }
         if let Some(f) = &mut self.beyond {
+            let _mv = crate::frame_profile::part("mv_beyond");
             let fixed = self
                 .doors
                 .iter()
@@ -1086,6 +1090,7 @@ impl Interactions {
             }
         }
         if let Some(f) = &mut self.fortress {
+            let _mv = crate::frame_profile::part("mv_fortress");
             let fixed = self
                 .doors
                 .iter()
@@ -1109,6 +1114,7 @@ impl Interactions {
             }
         }
         if let Some(village) = &mut self.village {
+            let _mv = crate::frame_profile::part("mv_village");
             let fixed = self
                 .doors
                 .iter()
@@ -1118,6 +1124,7 @@ impl Interactions {
             village.advance(dt, map, world, player, &fixed)?;
         }
         if let Some(school) = &mut self.school {
+            let _mv = crate::frame_profile::part("mv_school");
             let fixed = self
                 .doors
                 .iter()
@@ -1128,6 +1135,7 @@ impl Interactions {
             school.advance(dt, map, world, player, &fixed)?;
         }
         if let Some(gym) = &mut self.gym {
+            let _mv = crate::frame_profile::part("mv_gym");
             let fixed = self
                 .doors
                 .iter()
@@ -1139,6 +1147,7 @@ impl Interactions {
             gym.advance(clock, map, world, player, &fixed)?;
         }
         if let Some(s) = &mut self.school2 {
+            let _mv = crate::frame_profile::part("mv_school2");
             let fixed = self
                 .doors
                 .iter()
@@ -1148,7 +1157,10 @@ impl Interactions {
                 .collect::<Vec<_>>();
             s.advance(dt, map, world, player, &fixed)?;
         }
-        self.level_advance(dt, map, world, player)?;
+        {
+            let _mv = crate::frame_profile::part("mv_levels");
+            self.level_advance(dt, map, world, player)?;
+        }
         if dt > 0. {
             for slot in &mut self.levels {
                 if let Some(name) = slot.ctl.take_presentation_event() { self.presentation.event(name); }
@@ -1679,6 +1691,13 @@ impl Interactions {
         if self.pool.as_ref().is_some_and(|p| {
             p.state.cinema.beat == Some(crate::pool::cinema::Beat::Talk)
                 && p.state.cinema.time < 0.5
+        }) {
+            return false;
+        }
+        // Handheld: the Elder Gnome's first line waits for the opening fade.
+        if self.pandemonium.as_ref().is_some_and(|p| {
+            p.state.cinema.beat == Some(crate::pandemonium::cinema::Beat::Warning)
+                && p.state.cinema.time < crate::pandemonium::cinema::WARNING_LEAD
         }) {
             return false;
         }

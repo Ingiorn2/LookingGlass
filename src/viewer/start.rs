@@ -9,7 +9,25 @@ pub enum Start {
     Quit,
 }
 
+/// The front-end main menu with its music, which stops once the choice is
+/// made (a game, the opening film or quitting).
 pub async fn choose(
+    assets: &mut Assets,
+    options: &mut Options,
+    menu: &mut Menu,
+    preferences: &mut crate::preferences::Preferences,
+    input: &mut crate::input::Input,
+    audio: &mut Audio,
+    store: &Store,
+    maps: &[String],
+) -> Start {
+    audio.front_music(assets, true);
+    let start = choose_inner(assets, options, menu, preferences, input, audio, store, maps).await;
+    audio.front_music(assets, false);
+    start
+}
+#[allow(clippy::too_many_arguments)]
+async fn choose_inner(
     assets: &mut Assets,
     options: &mut Options,
     menu: &mut Menu,

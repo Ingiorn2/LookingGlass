@@ -80,16 +80,24 @@ impl Atmosphere {
         material.set_uniform("FogEye", camera);
         material.set_uniform("DistanceFog", self.distance);
         material.set_uniform("LiquidFog", self.liquid);
-        for (i, prefix) in ["FogA", "FogB"].iter().enumerate() {
+        for (i, [name, min, max]) in [["FogA", "FogAMin", "FogAMax"], ["FogB", "FogBMin", "FogBMax"]]
+            .into_iter()
+            .enumerate()
+        {
             let v = self.volumes.get(i).copied().unwrap_or(Volume {
                 min: Vec3::ZERO,
                 max: Vec3::ZERO,
                 color: Vec4::ZERO,
             });
-            material.set_uniform(&format!("{prefix}Min"), v.min);
-            material.set_uniform(&format!("{prefix}Max"), v.max);
-            material.set_uniform(prefix, v.color);
+            material.set_uniform(min, v.min);
+            material.set_uniform(max, v.max);
+            material.set_uniform(name, v.color);
         }
+    }
+    /// Whether any fog could change a pixel: distance fog, a fog volume, or the
+    /// liquid the camera is in.
+    pub fn fog_active(&self) -> bool {
+        self.distance.w > 0. || self.liquid.w > 0. || self.volumes.iter().any(|v| v.color.w > 0.)
     }
     pub fn background(&self) -> Color {
         if self.liquid.w > 0. {

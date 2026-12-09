@@ -909,7 +909,7 @@ pub async fn run(assets: &mut Assets, options: &Options, launch: &Launch) -> Res
                 targets.extend(arena.stage.interactions.shot_targets());
                 aim_pointer.draw(&crate::combat::Context { world: &scene.world, targets: &targets },
                     crate::targeting::Sight { eye: body.player.eye(), direction,
-                        weapon: can_aim.then(|| personal.equipped()).flatten() },
+                        weapon: can_aim.then(|| personal.equipped()).flatten(), shots: None },
                     elapsed, camera_eye, &scene.atmosphere);
                 hud.draw_pickups(&arena.pickups, personal, camera_eye, frame.tick as f32 * FIXED_DT);
                 pickup_art.draw(&arena.pickups, personal, &arena.visit_key, &scene.atmosphere, camera_eye, frame.tick as f32 * FIXED_DT);

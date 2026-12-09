@@ -376,6 +376,84 @@ fn add_map_speaker(speakers: &mut Vec<Speaker>, speaker: Speaker, relocated: boo
         speakers.push(speaker);
     }
 }
+/// The track for the front-end menu, its volume, and where it came from (for
+/// the log).
+fn front_track(assets: &mut Assets) -> Result<Option<(String, f32, &'static str)>> {
+    let choice = std::env::var("LOOKING_GLASS_MENU_MUSIC").unwrap_or_else(|_| "auto".into());
+    let choice = choice.trim();
+    if matches!(choice, "0" | "off" | "none") {
+        return Ok(None);
+    }
+    if choice != "auto" {
+        return Ok(music_file(assets, choice)?.map(|(p, v)| (p, v, "chosen in the launcher")));
+    }
+    if assets.contains("ui/main.urc") {
+        let data = assets.read("ui/main.urc")?;
+        let (text, _, _) = encoding_rs::WINDOWS_1252.decode(&data);
+        for name in menu_file_tracks(&text) {
+            if let Some((path, volume)) = music_file(assets, &name)? {
+                return Ok(Some((path, volume, "named in ui/main.urc")));
+            }
+        }
+    }
+    // Every other soundtrack file belongs to a map of the same name; intro.mus
+    // belongs to none, so it is the one the original program plays before a
+    // game starts.
+    Ok(music_file(assets, FRONT_SOUNDTRACK)?
+        .map(|(p, v)| (p, v, "sound/music/intro.mus, the soundtrack of no map")))
+}
+const FRONT_SOUNDTRACK: &str = "sound/music/intro.mus";
+/// Music the original menu file may start when it opens: .mp3 or .mus files,
+/// a "soundtrack <name>" command, or .wav files under sound/music/ (menu
+/// clicks and hovers live elsewhere). Lines that mention music go to the log.
+fn menu_file_tracks(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let lower = line.to_lowercase();
+        let words = lower
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '"'))
+            .filter(|w| !w.is_empty())
+            .collect::<Vec<_>>();
+        let mut hit = false;
+        for (i, w) in words.iter().enumerate() {
+            let w = w.replace('\\', "/");
+            if w.ends_with(".mp3")
+                || w.ends_with(".mus")
+                || (w.ends_with(".wav") && w.contains("music/"))
+            {
+                found.push(w);
+                hit = true;
+            } else if w == "soundtrack" || w == "music" {
+                if let Some(next) = words.get(i + 1) {
+                    found.push(format!("sound/music/{next}.mus"));
+                }
+                hit = true;
+            }
+        }
+        if hit {
+            println!("Menu music: ui/main.urc line: {}", line.trim());
+        }
+    }
+    found
+}
+/// A playable track and its volume for a name: an .mp3/.wav in the data
+/// (also tried under sound/), or the "normal" (else first) cue of a .mus
+/// soundtrack.
+fn music_file(assets: &mut Assets, name: &str) -> Result<Option<(String, f32)>> {
+    let name = name.trim().trim_start_matches('/').replace('\\', "/").to_lowercase();
+    let candidates = [name.clone(), format!("sound/{name}")];
+    let Some(path) = candidates.into_iter().find(|c| assets.contains(c)) else {
+        return Ok(None);
+    };
+    if !path.ends_with(".mus") {
+        return Ok(Some((path, 1.)));
+    }
+    let mut cues = music_cues(std::str::from_utf8(&assets.read(&path)?)?)?;
+    let cue = cues.remove("normal").or_else(|| cues.into_values().next());
+    Ok(cue
+        .filter(|c| assets.contains(&c.path))
+        .map(|c| (c.path, c.volume)))
+}
 fn level_spec(assets: &mut Assets, name: &str, map: &Bsp) -> Result<LevelAudio> {
     let mut level = LevelAudio::default();
     // tower3 explicitly reuses hedge1 in the authored map soundtrack command.
@@ -634,6 +712,11 @@ pub struct Audio {
     playback: Option<Playback>,
     voice: Option<Sink>,
     music: Option<(Sink, Music)>,
+    /// Music of the front-end main menu, before any game exists. It keeps
+    /// playing while the menu pauses everything else.
+    front: Option<Sink>,
+    /// The front-end track's own volume (its soundtrack cue's "volume").
+    front_gain: f32,
     emitters: Vec<Emitter>,
     effects: Vec<Effect>,
     pending: Vec<Request>,
@@ -688,6 +771,8 @@ impl Audio {
             playback,
             voice: None,
             music: None,
+            front: None,
+            front_gain: 1.,
             emitters: Vec::new(),
             effects: Vec::new(),
             pending: Vec::new(),
@@ -870,6 +955,9 @@ impl Audio {
         self.fade_elapsed += dt;
         self.reaction_gate.tick(dt);
         let master = if self.settings.muted { 0. } else { 1. };
+        if let Some(sink) = &self.front {
+            sink.set_volume(master * self.settings.music * self.front_gain);
+        }
         if let Some((sink, music)) = &self.music {
             set_paused(sink, paused);
             let fade = if music.fade > 0. {
@@ -1102,7 +1190,26 @@ impl Audio {
             if !self.world_clips.contains_key(&request.path)
                 && !self.missing.contains(&request.path)
             {
-                match assets.read(&request.path).and_then(decode_clip) {
+                let started = std::time::Instant::now();
+                let decoded = {
+                    let _decode = crate::frame_profile::part("audio_decode");
+                    assets.read(&request.path).and_then(decode_clip)
+                };
+                if crate::frame_profile::enabled() {
+                    if let Ok(clip) = &decoded {
+                        // Sounds first heard during play are read and decoded
+                        // here, inside the frame; this shows what that costs.
+                        crate::frame_profile::count("n_audio_decodes", 1);
+                        println!(
+                            "AUDIO decoded {} in {:.0} ms: {:.1} MB, level sound cache {:.0} MB",
+                            request.path,
+                            started.elapsed().as_secs_f64() * 1000.,
+                            clip.samples.len() as f64 * 4. / 1048576.,
+                            (self.cache_samples + clip.samples.len()) as f64 * 4. / 1048576.
+                        );
+                    }
+                }
+                match decoded {
                     Ok(clip) => {
                         if self.cache_samples + clip.samples.len() > 32_000_000 {
                             self.resolved += u64::from(self.play_clip(clip, &request));
@@ -1352,6 +1459,50 @@ impl Audio {
         );
         self.music = Some((sink, cue));
         Ok(())
+    }
+    /// Starts (`on`) or stops the front-end main menu's music. The original
+    /// track already has its thunder mixed in, so nothing else plays.
+    /// The track is LOOKING_GLASS_MENU_MUSIC: "auto" (default) takes the one
+    /// the original ui/main.urc names, else the soundtrack of no map
+    /// (intro.mus); "0" means none; any other value is a .mp3 or .mus path
+    /// inside the game data.
+    pub fn front_music(&mut self, assets: &mut Assets, on: bool) {
+        if !on {
+            if let Some(sink) = self.front.take() {
+                sink.stop();
+            }
+            return;
+        }
+        if self.front.is_some() || self.playback.is_none() {
+            return;
+        }
+        let track = match front_track(assets) {
+            Ok(Some(track)) => track,
+            Ok(None) => {
+                println!("Menu music: off");
+                return;
+            }
+            Err(e) => {
+                eprintln!("Menu music unavailable: {e:#}");
+                return;
+            }
+        };
+        let started = (|| -> Result<Sink> {
+            let bytes = assets.read(&track.0)?;
+            let sink = self.playback.as_ref().unwrap().sink();
+            let master = if self.settings.muted { 0. } else { 1. };
+            sink.set_volume(master * self.settings.music * track.1);
+            sink.append(Decoder::new_looped(Cursor::new(bytes))?);
+            Ok(sink)
+        })();
+        match started {
+            Ok(sink) => {
+                println!("Menu music: {} at volume {:.2} ({})", track.0, track.1, track.2);
+                self.front = Some(sink);
+                self.front_gain = track.1;
+            }
+            Err(e) => eprintln!("Menu music {} unavailable: {e:#}", track.0),
+        }
     }
     pub fn stop_voice(&mut self) {
         if let Some(sink) = self.voice.take() {

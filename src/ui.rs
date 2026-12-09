@@ -13,6 +13,19 @@ pub const PAPER_TEXT: Color = Color::new(0.94, 0.89, 0.78, 1.);
 
 /// Keep gameplay lettering readable above the original reference resolution,
 /// while leaving enough horizontal space in small or narrow windows.
+/// Extra size for hint and notice boxes (LOOKING_GLASS_HINT_SCALE, 0.5 to 3).
+/// Small screens held close, like handhelds, want them larger than the
+/// scale that suits the rest of the overlay.
+fn hint_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_HINT_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(1., |v| v.clamp(0.5, 3.))
+    })
+}
 pub fn overlay_scale() -> f32 {
     (screen_height() / 900.).max(1.).min(screen_width() / 900.).clamp(0.6, 4.)
 }
@@ -369,7 +382,7 @@ impl Ui {
         );
     }
     pub fn toast(&self, text: &str, y: f32) {
-        let s = overlay_scale();
+        let s = overlay_scale() * hint_scale();
         let size = 22. * s;
         let w = (self.font.width(text, size) + 56. * s)
             .min(760. * s).min(screen_width() - 32. * s);

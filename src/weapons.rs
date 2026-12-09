@@ -804,6 +804,9 @@ pub(crate) struct Prop {
     model: tan::Model,
     meshes: Vec<Mesh>,
     scale: f32,
+    /// Largest distance of any vertex of any frame from the model origin, at
+    /// the definition's scale; sizes the on-screen test for world pickups.
+    reach: f32,
 }
 fn draw_mesh(mesh: &Mesh) {
     crate::render_fx::effect(mesh, crate::materials::Blend::AlphaAdd);
@@ -891,12 +894,22 @@ impl Prop {
                 texture: Some(tex),
             });
         }
+        let reach = model
+            .surfaces
+            .iter()
+            .flat_map(|s| s.frames.iter().flatten())
+            .fold(0_f32, |r, p| r.max(p.length()))
+            * def.scale.abs();
         Ok(Self {
             model,
             _material_layers: material_layers,
             meshes,
             scale: def.scale,
+            reach,
         })
+    }
+    pub(crate) fn reach(&self) -> f32 {
+        self.reach
     }
     pub(crate) fn point(&self, attachment: Transform, tag: &str, scale: f32) -> Vec3 {
         attachment.point(self.model.tags.get(tag).map_or(Vec3::ZERO, |v| v[0]) * self.scale * scale)

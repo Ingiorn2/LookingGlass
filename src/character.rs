@@ -15,7 +15,7 @@ use macroquad::{
 };
 use std::collections::BTreeMap;
 
-pub(crate) const CLIPS: [&str; 32] = [
+pub(crate) const CLIPS: [&str; 38] = [
     "idle_base_01",
     "walk_nowep",
     "run_nowep",
@@ -48,7 +48,80 @@ pub(crate) const CLIPS: [&str; 32] = [
     "ledge_pullup",
     "rope_climb_up_left",
     "rope_climb_down_right",
+    // Riding steam: the original THERMAL state (alice_legs.st).
+    "float",
+    // Handheld: WALK_BACKWARD and RUN_BACKWARD (alice_legs.st).
+    "walk_back_smallwep",
+    "walk_back_bigwep",
+    "run_back_nowep",
+    "run_back_smallwep",
+    "run_back_bigwep",
 ];
+/// Handheld: LOOKING_GLASS_WALK_STYLE=free keeps Looking Glass's own
+/// movement (Alice turns to run wherever she goes). Anything else (the
+/// default) is the original: she faces where the player looks, turns at most
+/// 65 degrees toward her movement and back-pedals when moving backward.
+pub(crate) fn original_walk() -> bool {
+    static ORIGINAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ORIGINAL.get_or_init(|| {
+        !std::env::var("LOOKING_GLASS_WALK_STYLE")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("free"))
+    })
+}
+/// Original leg yaw (fgame Player angles update): g_legclampangle 65,
+/// g_legtolerance 40, g_legswingspeed 200.
+const LEG_CLAMP: f32 = 65. * std::f32::consts::PI / 180.;
+const LEG_TOLERANCE: f32 = 40. * std::f32::consts::PI / 180.;
+const LEG_SWING: f32 = 200. * std::f32::consts::PI / 180.;
+fn wrap_angle(a: f32) -> f32 {
+    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+/// Where the original turns the model, whether it counts as moving, and
+/// whether the input is backward (forwardmove < 0). On the ground and above
+/// 32 units/s the model turns from the view toward the motion; backward
+/// motion is measured from straight back; the turn is clamped to 65 degrees.
+fn legs_target(view: f32, velocity: Vec2, wish: Vec2, grounded: bool) -> (f32, bool, bool) {
+    let forward = wish.dot(Vec2::from_angle(view));
+    let backward = forward < -0.05;
+    let moving = grounded && wish.length_squared() > 0.0025 && velocity.length() > 32.;
+    if !moving {
+        return (view, false, backward);
+    }
+    let mut offset = wrap_angle(velocity.y.atan2(velocity.x) - view);
+    if backward && offset.abs() > std::f32::consts::FRAC_PI_2 {
+        offset = wrap_angle(offset - std::f32::consts::PI);
+    }
+    (view + offset.clamp(-LEG_CLAMP, LEG_CLAMP), true, backward)
+}
+/// The original swings the legs toward their target: while standing only
+/// after they are more than 40 degrees off, then at half, full or double
+/// speed by how far off they are, until aligned. Moving keeps them turning,
+/// three times faster.
+fn legs_turn(facing: f32, target: f32, moving: bool, turning: bool, dt: f32) -> (f32, bool) {
+    let difference = wrap_angle(target - facing);
+    let turning = turning || moving || difference.abs() > LEG_TOLERANCE;
+    if !turning {
+        return (facing, false);
+    }
+    let pace = if difference.abs() < LEG_TOLERANCE * 0.5 {
+        0.5
+    } else if difference.abs() < LEG_TOLERANCE {
+        1.
+    } else {
+        2.
+    };
+    let step = LEG_SWING * pace * if moving { 3. } else { 1. } * dt;
+    if step >= difference.abs() {
+        (wrap_angle(target).rem_euclid(std::f32::consts::TAU), false)
+    } else {
+        (
+            (facing + step * difference.signum()).rem_euclid(std::f32::consts::TAU),
+            true,
+        )
+    }
+}
+/// Index of "float" in `CLIPS`.
+const FLOAT_CLIP: usize = 32;
 
 fn rope_pair(index: usize) -> Option<usize> {
     match index {
@@ -102,6 +175,7 @@ enum Motion {
     Airship,
     Hang,
     PullUp,
+    Float,
 }
 impl Motion {
     fn index(self) -> usize {
@@ -120,6 +194,7 @@ impl Motion {
                 | Self::Cart
                 | Self::Airship
                 | Self::Hang
+                | Self::Float
         )
     }
 }
@@ -163,6 +238,8 @@ struct Animator {
     landings: u64,
     large: bool,
     unarmed: bool,
+    /// Handheld: walking or running backward plays the back-pedal clips.
+    backward: bool,
     offset: f32,
     previous_offset: f32,
 }
@@ -222,6 +299,7 @@ impl Animator {
             landings: 0,
             large: false,
             unarmed: false,
+            backward: false,
             offset: 0.,
             previous_offset: 0.,
         }
@@ -297,6 +375,11 @@ impl Animator {
             } else {
                 Motion::Tread
             }
+        } else if player.steam || (self.motion == Motion::Float && !player.grounded) {
+            // In steam Alice floats with her skirt billowing; like the
+            // original THERMAL state she keeps floating after leaving the
+            // steam until she stands on the ground again.
+            Motion::Float
         } else if !player.grounded {
             if jump
                 || (self.motion == Motion::Takeoff && self.time < self.clips[3].duration() - 0.05)
@@ -348,6 +431,7 @@ impl Animator {
             },
             Motion::Cart => 20,
             Motion::Airship => 21,
+            Motion::Float => FLOAT_CLIP,
             Motion::Swim => 11,
             Motion::Tread => {
                 if self.unarmed {
@@ -372,6 +456,23 @@ impl Animator {
                     24
                 } else {
                     6
+                }
+            }
+            // WALK_BACKWARD has no unarmed clip: walk_back_smallwep is its default.
+            Motion::Walk if self.backward => {
+                if self.large {
+                    34
+                } else {
+                    33
+                }
+            }
+            Motion::Run if self.backward => {
+                if self.unarmed {
+                    35
+                } else if self.large {
+                    37
+                } else {
+                    36
                 }
             }
             Motion::Walk => {
@@ -559,6 +660,8 @@ pub struct Character {
     material: SkinMaterial,
     scale: f32,
     facing: f32,
+    /// Handheld: the original legs are mid-swing toward their target yaw.
+    legs_turning: bool,
     actions: Actions,
     visuals: Visuals,
     upper: Vec<bool>,
@@ -743,6 +846,7 @@ impl Character {
             material,
             scale: def.scale,
             facing: 0.,
+            legs_turning: false,
             actions,
             visuals,
             upper,
@@ -853,6 +957,21 @@ impl Character {
         }
         self.animator.large = [4, 7, 8].contains(&weapon.selected);
         self.animator.unarmed = weapon.selected == crate::weapons::UNARMED;
+        let legs = (original_walk()
+            && !player.swimming
+            && !player.climbing()
+            && player.script_motion == 0
+            && player.ledge.is_none()
+            && weapon.aim.truncate().length_squared() > 1e-6)
+            .then(|| {
+                legs_target(
+                    weapon.aim.y.atan2(weapon.aim.x),
+                    player.velocity.truncate(),
+                    player.wish,
+                    player.grounded,
+                )
+            });
+        self.animator.backward = legs.is_some_and(|(_, _, backward)| backward);
         self.animator.update(
             if self.visuals.ice_locked() { 0. } else { dt },
             player,
@@ -910,6 +1029,10 @@ impl Character {
         } else if dt > 0. && attack_aim.is_some() {
             let aim = attack_aim.unwrap();
             self.facing = aim.y.atan2(aim.x);
+            self.legs_turning = false;
+        } else if let Some((target, moving, _)) = legs.filter(|_| dt > 0.) {
+            (self.facing, self.legs_turning) =
+                legs_turn(self.facing, target, moving, self.legs_turning, dt);
         } else if dt > 0. && player.velocity.truncate().length() > 12. {
             let target = player.velocity.y.atan2(player.velocity.x);
             let difference = (target - self.facing + std::f32::consts::PI)
@@ -943,6 +1066,9 @@ impl Character {
         );
         self.weapon_notice = events.notice;
         let idle = self.animator.motion == Motion::Idle;
+        if let Some(from) = player.hit_from {
+            self.acting.hit_from(from, self.facing);
+        }
         self.acting.update(
             dt,
             idle,
@@ -1083,6 +1209,10 @@ impl Character {
         self.actions.ready_to_attack(selected)
             && self.animator.motion != Motion::Death
             && (selected != 6 || self.visuals.dice.ready())
+    }
+    /// Handheld: how many shots Alice has fired, for the aim marker's fade.
+    pub fn shots(&self) -> u64 {
+        self.visuals.shots
     }
     pub fn summon_target(&self) -> Option<crate::combat::Target> {
         self.visuals.dice.target()
@@ -2696,6 +2826,36 @@ pub async fn render_presentation(assets: &mut Assets) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn original_legs_turn_at_most_65_degrees_and_back_pedal() {
+        use std::f32::consts::FRAC_PI_2;
+        let deg = |d: f32| d.to_radians();
+        // Straight ahead: face the view.
+        let (t, moving, back) = legs_target(0., vec2(300., 0.), vec2(1., 0.), true);
+        assert!(moving && !back && t.abs() < 1e-5);
+        // Strafing right: turn toward it, clamped to 65 degrees.
+        let (t, _, back) = legs_target(0., vec2(0., -300.), vec2(0., -1.), true);
+        assert!(!back && (t + deg(65.)).abs() < 1e-5);
+        // Straight back: keep facing the view and back-pedal.
+        let (t, _, back) = legs_target(0., vec2(-300., 0.), vec2(-1., 0.), true);
+        assert!(back && t.abs() < 1e-4);
+        // Back and to the left: measured from straight back, so turn right 45.
+        let (t, _, back) = legs_target(
+            0.,
+            Vec2::from_angle(deg(135.)) * 300.,
+            Vec2::from_angle(deg(135.)),
+            true,
+        );
+        assert!(back && (t + deg(45.)).abs() < 1e-4);
+        // In the air or slow: face the view.
+        assert_eq!(legs_target(FRAC_PI_2, vec2(0., -300.), vec2(0., -1.), false).0, FRAC_PI_2);
+        // Standing: a 30-degree camera turn leaves the legs; 50 degrees turns them.
+        assert_eq!(legs_turn(0., deg(30.), false, false, 0.1), (0., false));
+        let (f, turning) = legs_turn(0., deg(50.), false, false, 0.1);
+        assert!(turning && (f - deg(40.)).abs() < 1e-4);
+        let (f, turning) = legs_turn(f, deg(50.), false, turning, 1.);
+        assert!(!turning && (f - deg(50.)).abs() < 1e-4);
+    }
     use crate::skeletal::Frame;
     fn animator() -> Animator {
         Animator::new(
@@ -2936,6 +3096,29 @@ mod tests {
         }
         assert_eq!(a.motion, Motion::Idle);
         a.reset(&p);
+        a.update(0.1, &p, false);
+        assert_eq!(a.motion, Motion::Idle);
+    }
+    #[test]
+    fn steam_floats_until_alice_lands_outside_it() {
+        assert_eq!(CLIPS[FLOAT_CLIP], "float");
+        let mut a = animator();
+        let mut p = Player::new(Vec3::ZERO);
+        p.grounded = true;
+        a.reset(&p);
+        p.grounded = false;
+        p.steam = true;
+        a.update(0.1, &p, false);
+        assert_eq!(a.motion, Motion::Float);
+        assert_eq!(a.sound_clip, Some(FLOAT_CLIP));
+        // Drifting out of the steam keeps the float pose in the air.
+        p.steam = false;
+        p.velocity = -Vec3::Z * 100.;
+        p.feet += p.velocity * 0.1;
+        a.update(0.1, &p, false);
+        assert_eq!(a.motion, Motion::Float);
+        p.velocity = Vec3::ZERO;
+        p.grounded = true;
         a.update(0.1, &p, false);
         assert_eq!(a.motion, Motion::Idle);
     }

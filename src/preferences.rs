@@ -110,7 +110,8 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             resolution: 2,
-            fullscreen: false,
+            // Handhelds have one fixed screen, so start fullscreen there.
+            fullscreen: cfg!(all(target_os = "linux", target_arch = "aarch64")),
             sensitivity: 1.,
             invert_mouse: false,
             camera_distance: 132.,

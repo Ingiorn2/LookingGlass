@@ -2,7 +2,9 @@
 //! Reference waits are reconstructed from local assets, never from frame counts.
 use super::*;
 
-pub const PAUSES: [f32; 6] = [1., 1., 1., 0.2, 1., 0.2];
+/// After gt3003: waitForDialog( .2 ), then cam_fadeout( .5 ) and wait( .5 )
+/// before the cut to the Cat.
+pub const PAUSES: [f32; 6] = [1., 1., 1., 0.2, 1., 0.7];
 
 pub(super) fn line_starts(assets: &mut Assets) -> Result<[f32; 6]> {
     let mut starts = [0.; 6];

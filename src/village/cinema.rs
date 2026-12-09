@@ -25,6 +25,12 @@ const GNOMES: [&str; 4] = [
     "Torchgnome4_Dialog",
 ];
 const CAST: [&str; 4] = ["torchgnome2", "torchgnome1", "torchgnome3", "torchgnome4"];
+/// Handheld: each Gnome scene opens like the original: cam_fadeout( .5 ) to
+/// white over the gameplay view and wait( .5 ) before the cut and first line.
+const FADE_LEAD: f32 = 0.5;
+/// Handheld: gameplay continues this long after the trigger before the scene
+/// (Torchgnome3_Dialog_part2 starts with wait( 1.5 )).
+const FREE_LEAD: [f32; 4] = [0., 0., 1.5, 0.];
 const ALICE: &[&str] = &[
     "death_falling2_silent",
     "jump_falling2",
@@ -54,6 +60,7 @@ const CAT: &[&str] = &[
     "sit_idle1",
     "sit_idle2",
     "sit_talk1",
+    "sit_talk2",
     "sit_talk3",
     "sit_smile_open",
     "sit_smile_shut",
@@ -86,19 +93,40 @@ pub struct State {
     pub shot_time: f32,
     pub done: BTreeSet<String>,
     pub home: Option<Vec3>,
+    /// Handheld: the clock of the beat before this one, so an animation, a
+    /// camera path or a performer continues across beats as in the original.
+    #[serde(default)]
+    pub prior: f32,
+    /// Handheld: how long a triggered Gnome scene has waited before its
+    /// cinematic starts (Torchgnome3_Dialog_part2's wait( 1.5 )). Not saved.
+    #[serde(skip)]
+    pub wait: f32,
+    /// Handheld: time left in the current line and its pause (from Story).
+    #[serde(skip)]
+    pub remaining: f32,
+    /// Handheld: seconds left of the white fade back into play (every
+    /// original village scene ends with cam_fadein(.5) in white).
+    #[serde(default)]
+    pub exit: f32,
 }
 fn is_false(v: &bool) -> bool {
     !v
 }
 impl State {
     fn start(&mut self, beat: Beat) {
+        crate::timeline::event("scene", &format!("village {beat:?}"));
         self.beat = Some(beat);
         self.time = 0.;
         self.shot_time = 0.;
     }
+    /// Handheld: start `beat`, remembering how long the previous one ran.
+    fn follow(&mut self, beat: Beat) {
+        self.prior = self.time;
+        self.start(beat);
+    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            [self.time, self.line_time, self.shot_time]
+            [self.time, self.line_time, self.shot_time, self.prior, self.exit]
                 .iter()
                 .all(|v| v.is_finite() && (0. ..=1e6).contains(v))
                 && self.line < 32
@@ -128,6 +156,13 @@ pub struct Cinema {
 }
 fn fraction(t: f32, d: f32) -> f32 {
     (t / d).clamp(0., 1.)
+}
+/// Handheld: the original Rabbit turns toward each node before running to
+/// it (runto_pathnode). This rate reproduces its legs in the running original
+/// (1.6 s and 1.1 s, against about 1 s each of straight running).
+const RABBIT_TURN: f32 = 320.;
+fn turn(from: f32, to: f32) -> f32 {
+    (to - from + 540.).rem_euclid(360.) - 180.
 }
 fn pose(at: Vec3, yaw: f32) -> Transform {
     Transform {
@@ -204,6 +239,7 @@ impl Cinema {
             "climb_cat_node",
             "exit_cat_node",
             "essence_cat",
+            "bridge_cat",
         ] {
             ensure!(
                 points.contains_key(name),
@@ -231,7 +267,11 @@ impl Cinema {
                     &assets.read(&format!("{}/{file}", def.path))?,
                     rig.bones.len(),
                 )?;
-                durations.insert(format!("{model}/{clip}"), a.duration());
+                // Handheld: these lengths schedule `anim(); waitfor()` chains.
+                // The original resumes a waiting script when the clip reaches
+                // its last frame, one frame before its full length (TG4's
+                // talkbegin, talk2, talk1 take 6.3 s there, not 6.45 s).
+                durations.insert(format!("{model}/{clip}"), a.duration() - a.frame_time);
                 speeds.insert(
                     format!("{model}/{clip}"),
                     a.distance / a.duration() * def.scale,
@@ -326,11 +366,91 @@ impl Cinema {
             _ => Some("entry"),
         }
     }
-    fn cat_prelude(&self) -> f32 {
+    /// When the introduction's Cat starts walking (Cat beat clock).
+    fn cat_begin(&self) -> f32 {
         2. + self.duration("c_cheshire", "sit_smile_open")
             + self.duration("c_cheshire", "sit_smile_shut")
             + self.duration("c_cheshire", "sit_2walk")
-            + 1.6
+    }
+    /// Alice starts walking, the dialogue camera cuts in and the dialogue
+    /// thread starts, 1.6 s after the Cat's walk begins.
+    fn cat_prelude(&self) -> f32 {
+        self.cat_begin() + 1.6
+    }
+    fn cat_walk(&self) -> f32 {
+        self.cat_start.distance(self.at("cat_start_pos1")) / 75.
+    }
+    /// The Cat reaches its seat. Gvillage_RabbitHole_Start then waits 5 s
+    /// (the camera resumes), 25 s more (the Cat fades), 3 s and a 0.5 s fade.
+    fn cat_arrival(&self) -> f32 {
+        self.cat_begin() + self.cat_walk()
+    }
+    /// Introduction clock: the Cat beat's time, continued through IntroEnd.
+    fn intro_time(&self) -> f32 {
+        if self.state.beat == Some(Beat::IntroEnd) {
+            self.state.prior + self.state.time
+        } else {
+            self.state.time
+        }
+    }
+    /// Gvillage_Cat_Start_Anims after the Cat sits down (from its arrival).
+    fn intro_cat_clip(&self, since: f32) -> (&'static str, f32, bool) {
+        let (clip, time, looping) = self.acting(
+            "c_cheshire",
+            since,
+            &[
+                ("sit_idle1", Some(11.)),
+                ("sit_idle2", None),
+                ("sit_talk3", None),
+                ("sit_talk1", None),
+                ("sit_idle2", Some(8.)),
+                ("sit_talk3", None),
+                ("sit_smile_open", None),
+                ("sit_smile_shut", None),
+            ],
+        );
+        (if clip == "idle" { "sit_idle1" } else { clip }, time, looping)
+    }
+    /// Alice_Start_Anims, from the introduction clock.
+    fn intro_alice(&self, t: f32) -> (&'static str, f32, bool, Transform, f32) {
+        if t < self.cat_prelude() {
+            // Still the "ready" stance set when the camera reached the
+            // landing; `prior` holds how long it had played by this beat.
+            return ("ready", self.state_ready(t), true, self.points["alice_cat_talk1"], 1.);
+        }
+        let walk = t - self.cat_prelude();
+        let duration = (self.at("alice_cat_talk2") - self.at("alice_cat_talk1")).length() / 60.;
+        if walk < duration {
+            (
+                "walk",
+                walk,
+                true,
+                self.travel("alice_cat_talk1", "alice_cat_talk2", walk, 60.),
+                1.,
+            )
+        } else {
+            let (clip, time, looping) = self.acting(
+                "alice",
+                walk - duration,
+                &[
+                    ("idle_base_02_2_stand", None),
+                    (
+                        "idle_stand",
+                        Some(self.duration("alice", "idle_stand") + 8.),
+                    ),
+                    ("idle_stand_rocktoes", None),
+                ],
+            );
+            (clip, time, looping, self.points["alice_cat_talk2"], 1.)
+        }
+    }
+    /// How long Alice's "ready" stance has played, at Cat-beat time `t`.
+    fn state_ready(&self, t: f32) -> f32 {
+        if self.state.beat == Some(Beat::IntroEnd) {
+            t
+        } else {
+            self.state.prior + t
+        }
     }
     fn acting(
         &self,
@@ -356,8 +476,21 @@ impl Cinema {
         )
     }
     pub fn prepare_story(&self, story: &mut Story) -> bool {
+        // A triggered Gnome scene keeps its first line until the lead-in ends.
+        if self.state.beat.is_none()
+            && GNOMES
+                .iter()
+                .any(|id| !self.state.done.contains(*id) && story.sequence_pending(id) && story.progress(id).is_none())
+        {
+            return false;
+        }
         story.line_limit = if matches!(self.state.beat, Some(Beat::Fall | Beat::Rabbit)) {
             Some(0)
+        } else if self.state.beat == Some(Beat::Gnome(0))
+            || (self.state.beat == Some(Beat::Retreat) && self.state.time < 4.)
+        {
+            // Handheld: the Bridge Cat speaks 4 s after the Gnome runs off.
+            Some(2)
         } else if self.state.beat == Some(Beat::Gnome(1)) {
             Some(3)
         } else if self.state.beat == Some(Beat::Essence) && self.state.time < 11.5 {
@@ -369,8 +502,10 @@ impl Cinema {
             Some(Beat::Fall) => self.state.time >= 9.,
             Some(Beat::Rabbit) => false,
             Some(Beat::Knife) => self.state.time >= 2.,
-            Some(Beat::Cat) => self.state.time >= self.cat_prelude(),
+            // Gvillage_Start_Dialog waits 1 s before Alice's first line.
+            Some(Beat::Cat) => self.state.time >= self.cat_prelude() + 1.,
             Some(Beat::Essence) => self.state.time >= 0.5,
+            Some(Beat::Gnome(_)) => self.state.time >= 0.,
             _ => true,
         }
     }
@@ -387,16 +522,25 @@ impl Cinema {
         }
 
         if self.state.beat.is_none() {
-            for (i, id) in GNOMES.iter().enumerate() {
-                if !self.state.done.contains(*id) && story.progress(id).is_some() {
+            let pending = GNOMES
+                .iter()
+                .position(|id| !self.state.done.contains(*id) && story.sequence_pending(id));
+            match pending {
+                Some(i) if self.state.wait >= FREE_LEAD[i] || story.progress(GNOMES[i]).is_some() => {
                     self.state.home = None;
                     self.state.line = 0;
                     self.state.line_time = 0.;
+                    self.state.wait = 0.;
                     self.state.start(Beat::Gnome(i as u8));
-                    break;
+                    if story.progress(GNOMES[i]).is_none() {
+                        self.state.time = -FADE_LEAD;
+                    }
                 }
+                Some(_) => {}
+                None => self.state.wait = 0.,
             }
         }
+        self.state.remaining = story.remaining().unwrap_or(0.);
         if let Some(id) = self.scene_id() {
             if let Some((line, time)) = story.progress(id) {
                 let shot = |line: usize| match self.state.beat {
@@ -412,10 +556,20 @@ impl Cinema {
             }
         }
         if self.state.beat == Some(Beat::Fall) && self.state.time >= 9. && story.line_finished() {
-            self.state.start(Beat::Rabbit);
+            // `prior` becomes how long the "ready" stance (from 8.5 s) has played.
+            self.state.follow(Beat::Rabbit);
+            self.state.prior -= 8.5;
+        }
+        // Handheld: the Gnome runs off after his last line; the sequence
+        // continues with the Bridge Cat (Torchgnome1_Dialog calls
+        // Bridge_Cat_Thread before its own fade).
+        if self.state.beat == Some(Beat::Gnome(0)) && self.state.line == 2 && story.line_finished() {
+            self.state.follow(Beat::Retreat);
         }
         if self.state.beat == Some(Beat::Gnome(1)) && self.state.line == 3 && story.line_finished() {
+            let shot = self.state.shot_time;
             self.state.start(Beat::Essence);
+            self.state.prior = shot;
         }
     }
     pub fn completed(&mut self, id: &str) {
@@ -423,10 +577,14 @@ impl Cinema {
             return;
         }
         match self.state.beat {
-            Some(Beat::Cat) => self.state.start(Beat::IntroEnd),
-            Some(Beat::Gnome(0)) => self.state.start(Beat::Retreat),
-            Some(Beat::Knife) => self.state.start(Beat::KnifeEnd),
+            // Handheld: the introduction ends on its own clock (cat_arrival).
+            Some(Beat::Cat) => {}
+            Some(Beat::Gnome(0)) => self.state.follow(Beat::Retreat),
+            Some(Beat::Retreat) => self.state.follow(Beat::End(0)),
+            Some(Beat::Knife) => self.state.follow(Beat::KnifeEnd),
             Some(Beat::Essence) => self.state.start(Beat::End(1)),
+            // Handheld: TG4's camera keeps following its path to the fade.
+            Some(Beat::Gnome(3)) => self.state.follow(Beat::End(3)),
             Some(Beat::Gnome(i)) => self.state.start(Beat::End(i)),
             _ => {}
         }
@@ -441,6 +599,7 @@ impl Cinema {
         self.state.done.insert(id.into());
         self.state.beat = None;
         self.state.time = 0.;
+        self.state.exit = 0.5;
         Ok(())
     }
     fn exit_pose(&self, id: &str) -> Transform {
@@ -464,6 +623,12 @@ impl Cinema {
         Ok(true)
     }
     pub fn advance(&mut self, dt: f32, player: &mut Player, world: &World) -> Result<()> {
+        if dt > 0. {
+            self.state.exit = (self.state.exit - dt).max(0.);
+        }
+        if dt > 0. && self.state.beat.is_none() {
+            self.state.wait += dt;
+        }
         if dt <= 0. || !self.active() {
             return Ok(());
         }
@@ -475,24 +640,21 @@ impl Cinema {
         match self.state.beat {
             Some(Beat::KnifeEnd) if self.state.time >= 5. => self.state.start(Beat::Shrink),
             Some(Beat::Rabbit) if self.state.time >= self.rabbit_duration() => {
-                self.state.start(Beat::Cat)
+                let ready = self.state.prior + self.state.time;
+                self.state.start(Beat::Cat);
+                self.state.prior = ready;
+            }
+            Some(Beat::Cat) if self.state.time >= self.cat_arrival() + 30. => {
+                self.state.follow(Beat::IntroEnd)
             }
             Some(Beat::IntroEnd) if self.state.time >= 3.5 => self.finish(player, world)?,
-            Some(Beat::End(_)) if self.state.time >= 0.5 => self.finish(player, world)?,
-            Some(Beat::Retreat)
-                if self.state.time
-                    >= 0.5
-                        + self
-                            .at("torchgnome2_talk_pos1")
-                            .distance(self.at("torchgnome2_pos1"))
-                            / self.speeds["c_torchgnome/run"] =>
-            {
+            Some(Beat::End(i)) if self.state.time >= Self::end_length(i) => {
                 self.finish(player, world)?
             }
             Some(Beat::Shrink) if self.state.time >= 5.5 => self.finish(player, world)?,
             _ => {}
         }
-        if let Some(Beat::Gnome(i)) = self.state.beat {
+        if let Some(Beat::Gnome(i)) = self.state.beat.filter(|_| !self.leading()) {
             let node = if i == 2 && self.state.line >= 6 {
                 "alice_tg4_cat2"
             } else {
@@ -511,10 +673,46 @@ impl Cinema {
         }
         Ok(())
     }
+    /// Handheld: each Gnome scene's tail after its last line, from the
+    /// original: TG1 Bridge Cat fade 2 s + 0.5 s; TG2 0.5 s; TG3 part 2
+    /// wait 1 s + 0.5 s; TG4 wait 2.5 s + 0.5 s. The white fade-out is the
+    /// final 0.5 s of each.
+    fn end_length(i: u8) -> f32 {
+        match i {
+            0 => 2.5,
+            2 => 1.5,
+            3 => 3.,
+            _ => 0.5,
+        }
+    }
+    fn retreat_run(&self) -> f32 {
+        self.at("torchgnome2_talk_pos1")
+            .distance(self.at("torchgnome2_pos1"))
+            / self.speeds["c_torchgnome/run"]
+    }
+    /// The Rabbit's facing at its first node and along each leg, in degrees.
+    fn rabbit_yaws(&self) -> [f32; 3] {
+        let dir = |a: &str, b: &str| {
+            let d = self.at(b) - self.at(a);
+            d.y.atan2(d.x).to_degrees()
+        };
+        [
+            self.points["rabbit_pos1"].rotation.to_euler(EulerRot::ZYX).0.to_degrees(),
+            dir("rabbit_pos1", "rabbit_pos2"),
+            dir("rabbit_pos2", "rabbit_pos3"),
+        ]
+    }
+    /// (turn, run) seconds of each leg.
+    fn rabbit_legs(&self) -> [(f32, f32); 2] {
+        let speed = self.speeds["c_whiterabbit/run"];
+        let [y0, y1, y2] = self.rabbit_yaws();
+        [
+            (turn(y0, y1).abs() / RABBIT_TURN, self.at("rabbit_pos1").distance(self.at("rabbit_pos2")) / speed),
+            (turn(y1, y2).abs() / RABBIT_TURN, self.at("rabbit_pos2").distance(self.at("rabbit_pos3")) / speed),
+        ]
+    }
     fn rabbit_duration(&self) -> f32 {
-        ((self.at("rabbit_pos2") - self.at("rabbit_pos1")).length()
-            + (self.at("rabbit_pos3") - self.at("rabbit_pos2")).length())
-            / self.speeds["c_whiterabbit/run"]
+        self.rabbit_legs().iter().map(|(t, r)| t + r).sum()
     }
     fn travel(&self, a: &str, b: &str, t: f32, speed: f32) -> Transform {
         let from = self.at(a);
@@ -577,34 +775,10 @@ impl Cinema {
                 pose(self.at("alice_cat_talk1"), 270.),
                 1.,
             ),
-            Beat::Cat => {
-                let walk = (t - self.cat_prelude() + 1.6).max(0.);
-                let duration =
-                    (self.at("alice_cat_talk2") - self.at("alice_cat_talk1")).length() / 60.;
-                if walk < duration {
-                    (
-                        "walk",
-                        walk,
-                        true,
-                        self.travel("alice_cat_talk1", "alice_cat_talk2", walk, 60.),
-                        1.,
-                    )
-                } else {
-                    let (clip, time, looping) = self.acting(
-                        "alice",
-                        walk - duration,
-                        &[
-                            ("idle_base_02_2_stand", None),
-                            (
-                                "idle_stand",
-                                Some(self.duration("alice", "idle_stand") + 8.),
-                            ),
-                            ("idle_stand_rocktoes", None),
-                        ],
-                    );
-                    (clip, time, looping, self.points["alice_cat_talk2"], 1.)
-                }
-            }
+            // Handheld: Alice keeps her "ready" stance until Alice_Start_Anims
+            // starts, at the end of `cat_prelude`, and continues it through
+            // the end of the scene.
+            Beat::Cat | Beat::IntroEnd => self.intro_alice(self.intro_time()),
             Beat::Gnome(i) | Beat::End(i) => {
                 let name = if i == 2 && self.state.line >= 6 {
                     "alice_tg4_cat2"
@@ -683,10 +857,14 @@ impl Cinema {
             // This is a Rabbit cutaway. Alice remains where she picked up the
             // Blade; the original script's warp to the Gnome marker is disabled.
             Beat::Shrink => ("idle_stand", t, true, self.points["alice_knife_node"], 1.),
-            Beat::IntroEnd => ("idle_stand", t, true, self.points["alice_cat_talk2"], 1.),
+            // Fall (from 8.5 s) and Rabbit: the "ready" stance keeps playing.
             _ => (
                 "ready",
-                (t - 8.5).max(0.),
+                if beat == Beat::Rabbit {
+                    self.state.prior + t
+                } else {
+                    (t - 8.5).max(0.)
+                },
                 true,
                 self.points["alice_cat_talk1"],
                 1.,
@@ -694,7 +872,14 @@ impl Cinema {
         }
     }
 
+    /// Handheld: a Gnome scene's lead-in, still on the gameplay view.
+    fn leading(&self) -> bool {
+        matches!(self.state.beat, Some(Beat::Gnome(_))) && self.state.time < 0.
+    }
     pub fn camera(&self) -> Option<Camera> {
+        if self.leading() {
+            return None;
+        }
         let s = &self.state;
         let t = s.time;
         let (name, time) = match s.beat? {
@@ -702,16 +887,27 @@ impl Cinema {
             Beat::Fall if t < 8.5 => ("gvillage_start_p2", t - 4.),
             Beat::Fall => ("gvillage_start_p3", 0.),
             Beat::Rabbit => ("gvillage_start_p3", (t - 0.5).max(0.)),
+            // The original keeps the rabbit-chase camera moving while the Cat
+            // fades in, smiles and walks; it cuts to the dialogue camera only
+            // 1.6 s after the walk begins (the end of `cat_prelude`).
+            Beat::Cat if t < self.cat_prelude() => (
+                "gvillage_start_p3",
+                (self.rabbit_duration() - 0.5 + t).max(0.),
+            ),
+            // Handheld: the dialogue camera holds from its cut and resumes
+            // 5 s after the Cat sits down ($dialog_watch1.continue()).
             Beat::Cat | Beat::IntroEnd => (
                 "gvillage_start_p4",
-                if s.beat == Some(Beat::Cat) {
-                    (t - self.cat_prelude() - 5.).max(0.)
-                } else {
-                    30.
-                },
+                (self.intro_time() - self.cat_arrival() - 5.).max(0.),
             ),
-            Beat::Gnome(0) | Beat::Retreat => ("gvillage_tg1_path1", t),
-            Beat::Essence => ("gvillage_metap2", (t - 0.5).max(0.)),
+            // Handheld: one continuous path from the first line to the end.
+            Beat::Gnome(0) => ("gvillage_tg1_path1", t),
+            Beat::Retreat => ("gvillage_tg1_path1", s.prior + t),
+            Beat::End(0) => ("gvillage_tg1_path1", 1000.),
+            // Handheld: the TG2 shot runs on under the white fade; the cut
+            // to the Essence Cat comes with cuecamera after wait( .5 ).
+            Beat::Essence if t < 0.5 => ("gvillage_tg2p2", s.prior + t),
+            Beat::Essence => ("gvillage_metap2", t - 0.5),
             Beat::End(1) if s.line == 4 => ("gvillage_metap2", 11. + t),
             Beat::Gnome(1) | Beat::End(1) => (
                 if s.line == 0 {
@@ -729,15 +925,24 @@ impl Cinema {
                 },
                 if s.line < 3 { 0. } else { s.shot_time },
             ),
-            Beat::Gnome(_) | Beat::End(_) => ("gvillage_tg4_p1", t),
+            Beat::Gnome(_) => ("gvillage_tg4_p1", t),
+            Beat::End(_) => ("gvillage_tg4_p1", s.prior + t),
             Beat::Knife => ("gvillage_jdm2", t),
-            Beat::KnifeEnd => ("gvillage_jdm3", (t - 1.).max(0.)),
+            // Handheld: the Blade shot runs on for 1 s before the cut.
+            Beat::KnifeEnd if t < 1. => ("gvillage_jdm2", s.prior + t),
+            Beat::KnifeEnd => ("gvillage_jdm3", t - 1.),
             Beat::Shrink => ("gvillage_shrink_p1", (t - 1.5).max(0.)),
         };
         Some(self.tracks[name].sample(time))
     }
     pub fn fade(&self) -> (Color, f32) {
         let t = self.state.time;
+        // Handheld: the original fades back in from white after each scene.
+        if self.state.beat.is_none() {
+            return (WHITE, (self.state.exit / 0.5).clamp(0., 1.));
+        }
+        // Handheld: and fades out to white during each scene's last 0.5 s.
+        let out = |length: f32| ((t - (length - 0.5)) / 0.5).clamp(0., 1.);
         if self.state.beat == Some(Beat::Fall) {
             (BLACK, (1. - t / 3.).clamp(0., 1.))
         } else {
@@ -746,6 +951,17 @@ impl Cinema {
                 match self.state.beat {
                     Some(Beat::Essence) => if t < 0.5 { t / 0.5 } else { (1. - (t - 0.5) / 0.5).max(0.) },
                     Some(Beat::End(1)) if self.state.line == 4 => (t / 0.5).min(1.),
+                    Some(Beat::End(i)) => out(Self::end_length(i)),
+                    Some(Beat::IntroEnd) => out(3.5),
+                    Some(Beat::Shrink) => out(5.5),
+                    Some(Beat::Gnome(_)) if t < 0. => ((t + FADE_LEAD) / FADE_LEAD).clamp(0., 1.),
+                    // TG3: cam_fadeout( .5 ) after gt3003, cut, cam_fadein( .5 ).
+                    Some(Beat::Gnome(2)) if self.state.line == 5 => {
+                        ((0.5 - self.state.remaining) / 0.5).clamp(0., 1.)
+                    }
+                    Some(Beat::Gnome(2)) if self.state.line == 6 && self.state.line_time < 0.5 => {
+                        1. - self.state.line_time / 0.5
+                    }
                     Some(Beat::Gnome(_) | Beat::Knife) => (1. - t / 0.5).clamp(0., 1.),
                     _ => 0.,
                 },
@@ -762,6 +978,7 @@ impl Cinema {
     pub fn apply_npcs(&self, npcs: &mut crate::npc::Npcs) {
         let mut hidden = vec!["rabbit_actor1", "cat_hole1", "knife_cat"];
         match self.state.beat {
+            Some(Beat::Gnome(_)) if self.leading() => {}
             Some(Beat::Gnome(i) | Beat::End(i)) => {
                 hidden.push(CAST[i as usize]);
                 if i == 2 && self.state.line >= 6 {
@@ -840,6 +1057,20 @@ impl Cinema {
                 }),
                 cues: &[(0., "sound/character/cheshire_cat/disappear.wav")],
             }),
+            Some(Beat::Retreat) => clocks.push(Clock {
+                key: "village-bridge-cat",
+                time: s.time,
+                period: None,
+                origin: self.at("bridge_cat"),
+                cues: &[(3., "sound/character/cheshire_cat/appear.wav")],
+            }),
+            Some(Beat::End(0)) => clocks.push(Clock {
+                key: "village-bridge-cat-gone",
+                time: s.time,
+                period: None,
+                origin: self.at("bridge_cat"),
+                cues: &[(0., "sound/character/cheshire_cat/disappear.wav")],
+            }),
             Some(Beat::Rabbit | Beat::Shrink) => clocks.push(Clock {
                 key: "village-rabbit-run",
                 time: s.time,
@@ -857,11 +1088,17 @@ impl Cinema {
         let s = &self.state;
         let speed = self.speeds["c_whiterabbit/run"];
         if s.beat == Some(Beat::Rabbit) {
-            let first = (self.at("rabbit_pos2") - self.at("rabbit_pos1")).length() / speed;
-            if s.time < first {
-                self.travel("rabbit_pos1", "rabbit_pos2", s.time, speed)
+            let [(t1, r1), (t2, _)] = self.rabbit_legs();
+            let [y0, y1, y2] = self.rabbit_yaws();
+            let t = s.time;
+            if t < t1 {
+                pose(self.at("rabbit_pos1"), y0 + turn(y0, y1) * fraction(t, t1))
+            } else if t < t1 + r1 {
+                self.travel("rabbit_pos1", "rabbit_pos2", t - t1, speed)
+            } else if t < t1 + r1 + t2 {
+                pose(self.at("rabbit_pos2"), y1 + turn(y1, y2) * fraction(t - t1 - r1, t2))
             } else {
-                self.travel("rabbit_pos2", "rabbit_pos3", s.time - first, speed)
+                self.travel("rabbit_pos2", "rabbit_pos3", t - t1 - r1 - t2, speed)
             }
         } else if s.beat == Some(Beat::Shrink) {
             self.travel(
@@ -1201,11 +1438,21 @@ impl Art {
             material: crate::character::skin_material()?,
         })
     }
+    /// Handheld: every village Cat has "headwatch" (or watchenemy) on Alice
+    /// in the original; only its head turns, its body keeps its marker.
+    fn watch_cat(&mut self, at: Transform, eye: Vec3) {
+        let mut watch = crate::facial::Watch::default();
+        watch.update(
+            10.,
+            Some(at.rotation.conjugate() * (eye - (at.translation + Vec3::Z * 32.))),
+        );
+        self.cat.watch(watch);
+    }
     pub fn story_pose(&mut self, story: &Story) {
         self.alice.mouth(story.mouth(&["fakeplayer", "player"]));
         self.rabbit.mouth(story.mouth(&["rabbit_actor1"]));
         self.cat
-            .mouth(story.mouth(&["cat_hole1", "cat_shrink1", "knife_cat", "essence_cat"]));
+            .mouth(story.mouth(&["cat_hole1", "cat_shrink1", "knife_cat", "essence_cat", "bridge_cat"]));
         for (g, name) in self.gnomes.iter_mut().zip(CAST) {
             g.mouth(story.mouth(&[name]));
         }
@@ -1243,18 +1490,22 @@ impl Art {
                 fullbright,
             );
         }
-        if let Some(beat) = s.beat {
+        // Handheld: during a Gnome scene's lead-in the world is still the gameplay one.
+        if let Some(beat) = s.beat.filter(|_| !c.leading()) {
             let (clip, time, looping, at, scale) = c.alice_pose(beat);
             self.alice.draw(clip, time, looping, at, scale, fullbright);
+            let alice_eye = at.translation + Vec3::Z * 60. * scale;
             if matches!(beat, Beat::Knife | Beat::KnifeEnd | Beat::Shrink) {
                 if let Some(tag) = self.alice.tag("tag_weapon", clip, time, at, 1.) {
                     self.knife.draw_frame(tag, 1., fullbright, time, true);
                 }
             }
             if beat == Beat::Knife || (beat == Beat::KnifeEnd && t < 2.) {
+                // knife_cat: "sit_idle1" throughout, with headwatch on Alice.
+                self.watch_cat(c.points["knife_cat"], alice_eye);
                 self.cat.draw_dissolving(
-                    "sit_talk1",
-                    s.line_time,
+                    "sit_idle1",
+                    if beat == Beat::Knife { t } else { s.prior + t },
                     true,
                     c.points["knife_cat"],
                     1.,
@@ -1280,11 +1531,11 @@ impl Art {
                     "torchgnome3_talk",
                     "torchgnome4_talk",
                 ][i];
-                let at = if beat == Beat::Retreat {
+                let at = if beat == Beat::Retreat || beat == Beat::End(0) {
                     c.travel(
                         name,
                         "torchgnome2_pos1",
-                        (t - 0.5).max(0.),
+                        if beat == Beat::Retreat { (t - 0.5).max(0.) } else { 1e3 },
                         c.speeds["c_torchgnome/run"],
                     )
                 } else {
@@ -1292,9 +1543,12 @@ impl Art {
                     let delta = at.translation - from;
                     pose(from, delta.y.atan2(delta.x).to_degrees())
                 };
-                let (clip, time, looping) = if beat == Beat::Retreat {
+                let (clip, time, looping) = if beat == Beat::End(0) {
+                    ("idle", t, true)
+                } else if beat == Beat::Retreat {
                     (
-                        if t < 0.5 { "idle" } else { "run" },
+                        // Handheld: runto stops at the pathnode.
+                        if t < 0.5 || t - 0.5 >= c.retreat_run() { "idle" } else { "run" },
                         (t - 0.5).max(0.),
                         true,
                     )
@@ -1329,50 +1583,36 @@ impl Art {
                 self.gnomes[i].draw(clip, time, looping, at, 1., fullbright);
             }
             if matches!(beat, Beat::Cat | Beat::IntroEnd) {
-                let begin = 2.
-                    + c.duration("c_cheshire", "sit_smile_open")
-                    + c.duration("c_cheshire", "sit_smile_shut")
-                    + c.duration("c_cheshire", "sit_2walk");
-                let walk = (t - begin).max(0.);
-                let duration = c.cat_start.distance(c.at("cat_start_pos1")) / 75.;
-                let at = if beat == Beat::IntroEnd {
-                    c.points["cat_start_pos1"]
-                } else {
-                    pose(
-                        c.cat_start
-                            .lerp(c.at("cat_start_pos1"), fraction(walk, duration)),
-                        90.,
-                    )
-                };
-                let (clip, time, looping) = if beat == Beat::IntroEnd || t < 2. {
-                    ("sit_idle1", t, true)
-                } else if t < 2. + c.duration("c_cheshire", "sit_smile_open") {
-                    ("sit_smile_open", t - 2., false)
-                } else if t < begin - c.duration("c_cheshire", "sit_2walk") {
-                    (
-                        "sit_smile_shut",
-                        t - 2. - c.duration("c_cheshire", "sit_smile_open"),
-                        false,
-                    )
-                } else if t < begin {
+                // Handheld: one introduction clock across both beats, and
+                // Gvillage_Cat_Start_Anims once the Cat sits down.
+                let it = c.intro_time();
+                let begin = c.cat_begin();
+                let walk = (it - begin).max(0.);
+                let duration = c.cat_walk();
+                let at = pose(
+                    c.cat_start
+                        .lerp(c.at("cat_start_pos1"), fraction(walk, duration)),
+                    90.,
+                );
+                let open = c.duration("c_cheshire", "sit_smile_open");
+                let (clip, time, looping) = if it < 2. {
+                    ("sit_idle1", it, true)
+                } else if it < 2. + open {
+                    ("sit_smile_open", it - 2., false)
+                } else if it < begin - c.duration("c_cheshire", "sit_2walk") {
+                    ("sit_smile_shut", it - 2. - open, false)
+                } else if it < begin {
                     (
                         "sit_2walk",
-                        t - begin + c.duration("c_cheshire", "sit_2walk"),
+                        it - begin + c.duration("c_cheshire", "sit_2walk"),
                         false,
                     )
                 } else if walk < duration {
                     ("walk", walk, true)
                 } else {
-                    (
-                        if s.line == 2 || s.line >= 4 {
-                            "sit_talk3"
-                        } else {
-                            "sit_idle2"
-                        },
-                        s.line_time,
-                        true,
-                    )
+                    c.intro_cat_clip(walk - duration)
                 };
+                self.watch_cat(at, alice_eye);
                 self.cat.draw_dissolving(
                     clip,
                     time,
@@ -1389,12 +1629,14 @@ impl Art {
             } else if beat == Beat::Essence || (beat == Beat::End(1) && s.line == 4) {
                 let age = if beat == Beat::Essence { (t - 0.5).max(0.) } else { 11. + t };
                 let opacity = fraction(age, 2.) * (1. - fraction(age - 10., 2.));
+                self.watch_cat(c.points["essence_cat"], alice_eye);
                 self.cat.draw_dissolving(
                     if age < 6. { "sit_idle1" } else { "sit_smile_open" },
                     if age < 6. { age } else { age - 6. }, age < 6.,
                     c.points["essence_cat"], 1., fullbright, 1. - opacity,
                 );
             } else if beat == Beat::Gnome(2) && s.line >= 6 {
+                self.watch_cat(c.points["cat_tg3_talk"], alice_eye);
                 self.cat.draw(
                     if s.line == 7 {
                         "sit_idle1"
@@ -1407,7 +1649,39 @@ impl Art {
                     1.,
                     fullbright,
                 );
+            } else if beat == Beat::End(2) {
+                // Handheld: the original fades $cat_hole1 here, not this Cat,
+                // so it stays until the scene's own white fade.
+                self.watch_cat(c.points["cat_tg3_talk"], alice_eye);
+                self.cat.draw("sit_idle1", t, true, c.points["cat_tg3_talk"], 1., fullbright);
             }
+            if (beat == Beat::Retreat && t >= 3.) || beat == Beat::End(0) {
+                // Handheld: Bridge_Cat_Thread, which Torchgnome1_Dialog calls
+                // after the Gnome runs off: a 2 s fade-in at 3 s with
+                // Bridge_Cat_Anims, its line at 4 s, and a 2 s fade-out once
+                // the line and its 1 s wait are over.
+                let since = if beat == Beat::Retreat {
+                    t - 3.
+                } else {
+                    s.prior - 3. + t
+                };
+                let (clip, time, looping) = c.acting(
+                    "c_cheshire",
+                    since,
+                    &[("sit_idle1", Some(5.)), ("sit_talk2", None), ("sit_talk1", None)],
+                );
+                let clip = if clip == "idle" { "sit_idle1" } else { clip };
+                let opacity = if beat == Beat::Retreat {
+                    fraction(t - 3., 2.)
+                } else {
+                    1. - fraction(t, 2.)
+                };
+                let at = c.points["bridge_cat"];
+                self.watch_cat(at, alice_eye);
+                self.cat
+                    .draw_dissolving(clip, time, looping, at, 1., fullbright, 1. - opacity);
+            }
+            self.cat.watch(Default::default());
         }
         gl_use_default_material();
     }

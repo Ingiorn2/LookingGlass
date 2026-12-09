@@ -59,6 +59,14 @@ pub struct Player {
     rope_cooldown: f32,
     #[serde(default)]
     pub knockback_time: f32,
+    /// Handheld: the horizontal direction a hit came from (opposite its
+    /// knockback), for Alice's directional pain gesture. Not saved.
+    #[serde(skip)]
+    pub hit_from: Option<Vec3>,
+    /// Handheld: the latest movement input (world space, relative to the
+    /// view), for the original leg yaw and back-pedal gait. Not saved.
+    #[serde(skip)]
+    pub wish: Vec2,
     #[serde(default)]
     pub updraft_time: f32,
     #[serde(default)]
@@ -146,6 +154,8 @@ impl Player {
             rope: None,
             rope_cooldown: 0.,
             knockback_time: 0.,
+            hit_from: None,
+            wish: Vec2::ZERO,
             updraft_time: 0.,
             script_motion: 0,
             script_rope_rise: 0.,
@@ -189,6 +199,7 @@ impl Player {
         }
         self.cancel_climb();
         self.release_rope();
+        self.hit_from = (-impulse.truncate()).try_normalize().map(|d| d.extend(0.));
         self.velocity = (self.velocity + impulse).clamp_length_max(10000.);
         self.knockback_time = 0.2;
         if self.velocity.z > 1. {
@@ -334,9 +345,13 @@ impl Player {
             })
     }
     pub fn tick(&mut self, world: &World, input: Controls) {
+        self.wish = input.wish;
         self.ledge_cooldown = (self.ledge_cooldown - FIXED_DT).max(0.);
         self.rope_cooldown = (self.rope_cooldown - FIXED_DT).max(0.);
         self.knockback_time = (self.knockback_time - FIXED_DT).max(0.);
+        if self.knockback_time <= 0. {
+            self.hit_from = None;
+        }
         self.steam = world.traversal.updraft(self.feet);
         self.updraft_time = if self.steam {
             0.1

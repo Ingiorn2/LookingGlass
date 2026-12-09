@@ -216,6 +216,15 @@ fn read_pad(index: u32) -> Option<RawPad> {
     }
     #[cfg(target_os = "linux")]
     {
+        // Launchers that already turn the pad into keys and mouse (PortMaster's
+        // gptokeyb) set LOOKING_GLASS_LINUX_PAD=0 so the pad is not read twice.
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| {
+            std::env::var("LOOKING_GLASS_LINUX_PAD").map_or(true, |v| v.trim() != "0")
+        });
+        if !on {
+            return None;
+        }
         linux_pad::read(index)
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -223,6 +232,27 @@ fn read_pad(index: u32) -> Option<RawPad> {
         let _ = index;
         None
     }
+}
+/// The run key as the game uses it. With LOOKING_GLASS_RUN_TOGGLE=1 (set by
+/// the handheld launcher) each press flips it between held and released, so a
+/// stick click starts or stops running instead of having to stay pressed.
+/// Several reads in one frame see the same press once.
+pub fn run_key(held: bool) -> bool {
+    static TOGGLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*TOGGLE.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_RUN_TOGGLE").is_ok_and(|v| v.trim() == "1")
+    }) {
+        return held;
+    }
+    thread_local! {
+        static STATE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    }
+    STATE.with(|state| {
+        let (on, was_held) = state.get();
+        let on = on != (held && !was_held);
+        state.set((on, held));
+        on
+    })
 }
 fn stick(x: i16, y: i16, deadzone: f32) -> Vec2 {
     let v = vec2(x as f32 / 32767., y as f32 / 32767.);

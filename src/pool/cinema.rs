@@ -105,6 +105,7 @@ impl State {
         }
     }
     pub(super) fn start(&mut self, beat: Beat) {
+        crate::timeline::event("scene", &format!("pool {beat:?}"));
         self.beat = Some(beat);
         self.time = 0.;
         self.shot = 0;

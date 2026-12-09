@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
     "itemlist",
     "cheshire",
     "fullbright",
+    "setpos",
     "quit",
 ];
 #[derive(Debug, PartialEq)]
@@ -47,6 +48,7 @@ pub enum Command {
     Items,
     Cheshire,
     Fullbright,
+    SetPos(Vec3),
     Quit,
 }
 pub fn parse(line: &str) -> Result<Command, String> {
@@ -84,6 +86,10 @@ pub fn parse(line: &str) -> Result<Command, String> {
         ["cheshire"] => Ok(Command::Cheshire),
         ["fullbright"] => Ok(Command::Fullbright),
         ["quit"] => Ok(Command::Quit),
+        ["setpos", x, y, z] => {
+            let n = |v: &str| number(v, -65536., 65536.);
+            Ok(Command::SetPos(vec3(n(x)?, n(y)?, n(z)?)))
+        }
         _ => Err("Unknown command or arguments. Type help for supported commands.".into()),
     }
 }
@@ -319,6 +325,7 @@ mod tests {
                 Command::Give("w_knife.tik".into()),
             ),
             ("map pandemonium", Command::Map("pandemonium".into(), None)),
+            ("setpos -4932 5376 -100.5", Command::SetPos(vec3(-4932., 5376., -100.5))),
         ] {
             assert_eq!(parse(text), Ok(expected), "{text}");
         }
@@ -332,6 +339,8 @@ mod tests {
             "cg_cameradist 2048",
             "give ../w_knife.tik",
             "give w_knife.tik;quit",
+            "setpos 1 2",
+            "setpos 1 2 NaN",
             "notarget 1",
             "wuss extra",
         ] {

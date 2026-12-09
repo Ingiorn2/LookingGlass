@@ -298,6 +298,9 @@ pub static LEGACY: &[BeatSpec] = &[
         source_lines: 3,
         calls: Calls::Legacy,
     },
+    // Handheld: Torchgnome1_Dialog calls Bridge_Cat_Thread before its fade;
+    // append that Cat line after the three saved Gnome lines.
+    BeatSpec::linear("gvillage", "Torchgnome1_Dialog", "../gvillage", "Bridge_Cat_Thread", 1),
     BeatSpec {
         map: "gvillage",
         event: "Torchgnome2_Dialog",

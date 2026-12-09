@@ -324,6 +324,16 @@ impl Art {
             {
                 continue;
             }
+            // Animating and lighting a pickup costs the CPU even when it is
+            // off screen. Essences are tested below with their placed origin.
+            let skip_offscreen = |reach: f32| {
+                let off = !crate::render_fx::maybe_visible(item.origin, reach + 8.);
+                crate::frame_profile::count(
+                    if off { "n_pickups_culled" } else { "n_pickups_drawn" },
+                    1,
+                );
+                off
+            };
             let prop = match item.kind {
                 crate::inventory::PickupKind::Power(kind) => {
                     &mut self.props[match kind {
@@ -352,6 +362,9 @@ impl Art {
                 }
                 crate::inventory::PickupKind::Weapon(_) => continue,
             };
+            if skip_offscreen(prop.reach()) {
+                continue;
+            }
             prop.draw_frame(
                 crate::skeletal::Transform {
                     translation: item.origin,
@@ -374,17 +387,26 @@ impl Art {
                 .total_cmp(&camera.distance_squared(a.1))
         });
         for (grade, origin) in essences {
+            // Essence crystals are small; 48 units covers their glow sprites.
+            if !crate::render_fx::maybe_visible(origin, 48.) {
+                crate::frame_profile::count("n_essences_culled", 1);
+                continue;
+            }
             self.essence.draw(grade, origin, atmosphere, camera, clock);
         }
         // These authored bursts live at most 3 seconds. Keep a short tail,
         // bounded even if many items are collected between rendered frames.
         self.collected
             .retain(|(_, _, start)| (0. ..=4.).contains(&(clock - start)));
-        crate::render::depth_read_only(|| {
-            for (model, origin, start) in &self.collected {
-                self.collection_fx[model].draw(clock - start, *origin, 0., camera, atmosphere);
-            }
-        });
+        // depth_read_only submits everything queued so far; without bursts
+        // that work belongs to a later submission, not to the pickups.
+        if !self.collected.is_empty() {
+            crate::render::depth_read_only(|| {
+                for (model, origin, start) in &self.collected {
+                    self.collection_fx[model].draw(clock - start, *origin, 0., camera, atmosphere);
+                }
+            });
+        }
         gl_use_default_material();
     }
 }

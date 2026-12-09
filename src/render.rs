@@ -28,6 +28,30 @@ pub use water_check::check as check_water;
 mod camera_portal;
 pub use billboard_check::check as check_billboards;
 
+/// Vertex and index capacity of one Macroquad draw call, shared by the window
+/// configuration and world batch merging so merged batches always fit.
+///
+/// Macroquad gives every draw call slot its own GPU buffers of this full size.
+/// At 60000 vertices that is about 3 MB per slot; a frame with ~150 slots then
+/// claims hundreds of MB, which a 1 GB ARM handheld with shared graphics memory
+/// cannot hold. ARM Linux builds default to 16384 vertices (~0.9 MB per slot).
+/// Override with LOOKING_GLASS_DRAWCALL_VERTICES (1024..=60000).
+pub fn draw_call_limits() -> (usize, usize) {
+    static LIMITS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *LIMITS.get_or_init(|| {
+        let default = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            16384
+        } else {
+            60000
+        };
+        let vertices = std::env::var("LOOKING_GLASS_DRAWCALL_VERTICES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(default, |v| v.clamp(1024, 60000));
+        (vertices, vertices * 3)
+    })
+}
+
 pub(crate) const BLEND_COUNT: usize = 109;
 
 const VERTEX: &str = r#"#version 100
@@ -76,6 +100,43 @@ void main(){
  }
  gl_FragColor=vec4(rgb,alpha);
 }"#;
+/// The world fragment shader, changed only by benchmark experiments:
+/// "simple_shader" swaps in SIMPLE_FRAGMENT; "no_discard", "no_lights" and
+/// "no_fog" each remove one feature from the full shader, to see what it costs.
+fn diagnostic_fragment() -> String {
+    use crate::frame_profile::diag;
+    let mut source = if diag("simple_shader") { SIMPLE_FRAGMENT } else { FRAGMENT }.to_owned();
+    let mut knock_out = |name: &str, pairs: &[(&str, &str)]| {
+        if diag(name) {
+            let found = pairs.iter().map(|(old, _)| source.matches(old).count()).sum::<usize>();
+            for (old, new) in pairs {
+                source = source.replace(old, new);
+            }
+            println!("Benchmark shader experiment {name}: {found} places changed");
+        }
+    };
+    knock_out("no_discard", &[("discard;", "{}")]);
+    knock_out("no_lights", &[("rgb+=diffuse.rgb*dynamicLight(worldPosition)*Gain.rgb;", "")]);
+    if diag("no_fog") {
+        source = strip_fog(&source);
+        println!("Benchmark shader experiment no_fog");
+    }
+    source
+}
+/// Benchmark-only stand-in for FRAGMENT: same inputs, no discards, cutouts,
+/// dynamic lights, fog or effects.
+const SIMPLE_FRAGMENT: &str = r#"#version 100
+precision mediump float;
+varying highp vec2 uv; varying highp vec3 lm; varying lowp vec4 color;
+uniform sampler2D Texture; uniform sampler2D LightAtlas; uniform vec2 AtlasGrid; uniform vec4 Gain;
+// LIGHTS
+// FOG
+void main(){
+ vec4 diffuse=texture2D(Texture,uv);
+ vec3 lighting=max(color.rgb,vec3(0.18));
+ if(lm.z>0.5){float index=floor(lm.z-1.0+0.1);vec2 tile=vec2(mod(index,AtlasGrid.x),floor(index/AtlasGrid.x));lighting=texture2D(LightAtlas,(tile+clamp(lm.xy,vec2(0.5/128.0),vec2(127.5/128.0)))/AtlasGrid).rgb*2.0;}
+ gl_FragColor=vec4(diffuse.rgb*lighting*Gain.rgb,diffuse.a*Gain.a*color.a);
+}"#;
 struct Layer {
     spec: Stage,
     textures: Vec<Texture2D>,
@@ -121,6 +182,9 @@ pub struct Scene {
     sky_motion: Option<crate::sky_sequence::Motion>,
     sky_props: Vec<Batch>,
     sky_backdrop: Option<Texture2D>,
+    /// Handheld: fog the portal sky with the distance fog too (set each
+    /// frame; only the Fortress arrival flight asks for it).
+    sky_fog: bool,
 }
 #[derive(Default, Clone, Copy, serde::Serialize)]
 pub struct DrawStats {
@@ -163,22 +227,40 @@ fn transform_bounds(
     }
     (lo, hi)
 }
-fn outside_bounds(min: Vec3, max: Vec3) -> bool {
-    let Some(m) = crate::render_fx::projection() else {
-        return false;
-    };
-    let points = [
-        vec3(min.x, min.y, min.z),
-        vec3(min.x, min.y, max.z),
-        vec3(min.x, max.y, min.z),
-        vec3(min.x, max.y, max.z),
-        vec3(max.x, min.y, min.z),
-        vec3(max.x, min.y, max.z),
-        vec3(max.x, max.y, min.z),
-        vec3(max.x, max.y, max.z),
-    ]
-    .map(|p| m * p.extend(1.));
-    (0..3).any(|a| points.iter().all(|p| p[a] < -p.w) || points.iter().all(|p| p[a] > p.w))
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Outside,
+    Inside,
+    Partly,
+}
+/// The current view's clip bounds as six planes (last row plus or minus
+/// another): a point p is within them all exactly when -w <= x, y, z <= w.
+fn view_planes() -> Option<[Vec4; 6]> {
+    let m = crate::render_fx::cull_projection()?;
+    let (x, y, z, w) = (m.row(0), m.row(1), m.row(2), m.row(3));
+    Some([w + x, w - x, w + y, w - y, w + z, w - z])
+}
+/// Where a box lies against the view. Outside means every corner is beyond one
+/// clip plane (the former test, which projected all eight corners); the corner
+/// farthest along each plane decides that, and the nearest one whether the box
+/// is wholly inside.
+fn box_side(planes: &[Vec4; 6], min: Vec3, max: Vec3) -> Side {
+    let mut side = Side::Inside;
+    for n in planes {
+        let pick = |toward: bool| {
+            let corner = |a: f32, lo: f32, hi: f32| if (a >= 0.) == toward { hi } else { lo };
+            vec3(corner(n.x, min.x, max.x), corner(n.y, min.y, max.y), corner(n.z, min.z, max.z))
+        };
+        let far = pick(true);
+        if n.x * far.x + n.y * far.y + n.z * far.z + n.w < 0. {
+            return Side::Outside;
+        }
+        let near = pick(false);
+        if n.x * near.x + n.y * near.y + n.z * near.z + n.w < 0. {
+            side = Side::Partly;
+        }
+    }
+    side
 }
 fn selected_mesh(mesh: &Mesh, compact: bool) -> Mesh {
     if !compact {
@@ -225,6 +307,18 @@ fn upload(image: texture::RgbaImage) -> Texture2D {
         );
     }
     t
+}
+/// Whether a blend only adds to what is already on screen: the destination
+/// factor is one and the source factor does not read the screen. Surfaces
+/// drawn this way give the same picture in any order among themselves.
+pub(crate) fn adds_only(b: Blend) -> bool {
+    match b {
+        Blend::Add | Blend::AlphaAdd | Blend::Invisible => true,
+        // Factor codes as in `blend`: 1 one; 0 zero, 2/3 (1-)source colour,
+        // 6/7 (1-)source alpha.
+        Blend::Factors(s, d) => d == 1 && matches!(s, 0 | 1 | 2 | 3 | 6 | 7),
+        _ => false,
+    }
 }
 pub(crate) fn blend_index(b: Blend) -> usize {
     match b {
@@ -298,12 +392,64 @@ thread_local! {
     static WORLD_MATERIALS: RefCell<BTreeMap<usize, Weak<Material>>> = RefCell::default();
 }
 pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
+    world_material_variant(index, true, true)
+}
+/// Whether layers without cut-out transparency use a copy of the world shader
+/// that has no `discard`. A shader that may discard pixels keeps the GPU from
+/// rejecting hidden pixels early (it must shade them, then test depth), which
+/// on the Mali handhelds more than doubled the time to draw the world.
+/// LOOKING_GLASS_SOLID_SHADER=0 (or the benchmark experiment "legacy_shader")
+/// keeps one shader for everything, as before.
+fn solid_shaders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_SOLID_SHADER").map_or(true, |v| v.trim() != "0")
+    }) && !crate::frame_profile::diag("legacy_shader")
+}
+/// Whether levels that start without fog also get copies of the world shader
+/// without the fog maths. They are used only in frames where every fog is off,
+/// where they draw exactly the same picture (LOOKING_GLASS_FOGLESS_SHADER=0, or
+/// the benchmark experiments "keep_fog" and "legacy_shader", turn this off).
+fn fogless_shaders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_FOGLESS_SHADER").map_or(true, |v| v.trim() != "0")
+    }) && !crate::frame_profile::diag("legacy_shader")
+        && !crate::frame_profile::diag("keep_fog")
+}
+thread_local! {
+    /// Whether the fog just given to the world materials is all off; read by
+    /// draw_batch to pick the fog-free copies.
+    static FOGLESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn note_fog(atmosphere: &Atmosphere) {
+    FOGLESS.with(|f| f.set(!atmosphere.fog_active()));
+}
+/// Removes the fog maths from the main of the world fragment shader. With all
+/// fog off they leave colours unchanged, so the picture stays the same.
+fn strip_fog(source: &str) -> String {
+    source
+        .replace("float visible=fogged(vec3(1.0),1.0).r;", "float visible=1.0;")
+        .replace("else if(FogMode>=0.0)rgb=fogged(rgb,FogMode);", "")
+}
+/// `cutouts: false` builds the variant without `discard`, for layers with no
+/// alpha test and no dissolve or ghost effect; `fog: false` the variant
+/// without fog maths, for frames without fog.
+fn world_material_variant(index: usize, cutouts: bool, fog: bool) -> Result<Rc<Material>> {
+    let key = index * 4 + usize::from(!cutouts) + 2 * usize::from(!fog);
     WORLD_MATERIALS.with(|cache| {
-        if let Some(material) = cache.borrow().get(&index).and_then(Weak::upgrade) {
+        if let Some(material) = cache.borrow().get(&key).and_then(Weak::upgrade) {
             return Ok(material);
         }
         let _stage = crate::frame_profile::load_stage("world_pipeline_create");
-        let fragment = crate::lighting::fragment(&crate::environment::fragment(FRAGMENT));
+        let mut source = diagnostic_fragment();
+        if !cutouts {
+            source = source.replace("discard;", "{}");
+        }
+        if !fog {
+            source = strip_fog(&source);
+        }
+        let fragment = crate::lighting::fragment(&crate::environment::fragment(&source));
         let mut uniforms = vec![
             UniformDesc::new("AtlasGrid", UniformType::Float2),
             UniformDesc::new("Fullbright", UniformType::Float1),
@@ -341,7 +487,7 @@ pub(crate) fn world_material(index: usize) -> Result<Rc<Material>> {
             )
             .map_err(|e| anyhow::anyhow!("World shader: {e:?}"))?,
         );
-        cache.borrow_mut().insert(index, Rc::downgrade(&material));
+        cache.borrow_mut().insert(key, Rc::downgrade(&material));
         Ok(material)
     })
 }
@@ -507,22 +653,38 @@ fn draw_batch(
     context: &mut DrawContext<'_>,
 ) {
     context.stats.batches += 1;
+    // Where world_draw goes: visibility, posing vertices, per-layer vertex
+    // colours and texture coordinates, and handing layers to the batcher.
+    let cull = crate::frame_profile::part("wb_cull");
     let (min, max) = transform_bounds(batch.bounds.0, batch.bounds.1, transform, offset);
     let can_cull = (context.enabled || context.required_pvs)
         && !batch.deforms.iter().any(crate::materials::Deform::moves_vertices)
         && batch.motion.is_none();
-    if can_cull && context.enabled && outside_bounds(min, max) {
+    let planes = if context.enabled { view_planes() } else { None };
+    let side = planes.as_ref().map_or(Side::Partly, |p| box_side(p, min, max));
+    if can_cull && context.enabled && side == Side::Outside {
         context.stats.culled += 1;
         return;
     }
     batch.mesh.indices.clear();
     if can_cull && !batch.parts.is_empty() {
+        // A batch wholly in view has every part in view: only the
+        // visibility table can still drop parts.
+        let plain = transform.is_none() && offset == Vec3::ZERO;
         for p in &batch.parts {
             if context.faces.as_ref().is_some_and(|v| !v[p.face]) {
                 continue;
             }
-            let (lo, hi) = transform_bounds(p.min, p.max, transform, offset);
-            if !context.enabled || !outside_bounds(lo, hi) {
+            let visible = side == Side::Inside
+                || planes.as_ref().map_or(true, |planes| {
+                    let (lo, hi) = if plain {
+                        (p.min, p.max)
+                    } else {
+                        transform_bounds(p.min, p.max, transform, offset)
+                    };
+                    box_side(planes, lo, hi) != Side::Outside
+                });
+            if !context.enabled || visible {
                 batch
                     .mesh
                     .indices
@@ -561,6 +723,8 @@ fn draw_batch(
         }
     }
     context.stats.triangles += batch.mesh.indices.len() / 3 * batch.layers.len();
+    drop(cull);
+    let pose = crate::frame_profile::part("wb_pose");
     for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
         // Billboards use source UV corners to build geometry. Animated layer
         // UVs from the previous frame must not move or rotate those corners.
@@ -637,9 +801,14 @@ fn draw_batch(
         triangles.sort_by(|a, b| distance(b).total_cmp(&distance(a)));
         batch.mesh.indices = triangles.into_iter().flatten().collect();
     }
+    drop(pose);
     let mut queued = Vec::new();
     for layer in &batch.layers {
-        let material = &materials[layer.material];
+        let layer_vertices = crate::frame_profile::part("wb_layer_vertices");
+        let solid = layer.spec.alpha_test == 0 && materials.len() >= BLEND_COUNT * 4;
+        let fogless = FOGLESS.with(std::cell::Cell::get) && materials.len() >= BLEND_COUNT * 8;
+        let section = usize::from(solid) + 2 * usize::from(fogless);
+        let material = &materials[layer.material + section * BLEND_COUNT * 2];
         for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
             let mut n = batch.normals[j];
             for deform in &batch.deforms {
@@ -667,6 +836,8 @@ fn draw_batch(
                 )) as u8;
         }
         batch.mesh.texture = Some(layer.textures[layer.spec.frame(time)].clone());
+        drop(layer_vertices);
+        let _submit = crate::frame_profile::part("wb_layer_submit");
         if crate::render_fx::active() && batch.transparent() && !backdrop && !batch.sky {
             if let Ok(mut pass) = crate::render_fx::pass(
                 selected_mesh(
@@ -792,6 +963,7 @@ impl Scene {
                 clear_background(Color::from_hex(0x303038));
                 set_camera(&camera);
                 crate::render_fx::begin_view(&camera, 0., &Atmosphere::default(), true);
+                note_fog(&Atmosphere::default());
                 for m in &self.bound_materials {
                     Atmosphere::default().apply(m, camera.position);
                     m.set_uniform("Fullbright", 1_f32);
@@ -841,6 +1013,10 @@ impl Scene {
             println!("PASS original prop {label}: {savings} triangles saved, {changed} changed pixels, distance {distance:.2}");
         }
         Ok(())
+    }
+    /// Handheld: whether the portal sky gets the distance fog this frame.
+    pub fn set_sky_fog(&mut self, on: bool) {
+        self.sky_fog = on;
     }
     pub fn set_sky_origin(&mut self, origin: Vec3) {
         self.sky_origin = Some(origin);
@@ -1001,6 +1177,7 @@ impl Scene {
             visibility: &self.map.visibility,
             stats: DrawStats::default(),
         };
+        note_fog(&self.atmosphere);
         for m in &self.bound_materials {
             self.atmosphere.apply(m, camera);
             m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
@@ -1175,8 +1352,9 @@ impl Scene {
                     .copied()
                     .filter(|_| !separate)
                     .filter(|&i| {
-                        batches[i].mesh.vertices.len() + vertices.len() < 60000
-                            && batches[i].mesh.indices.len() + indices.len() < 180000
+                        let (max_vertices, max_indices) = draw_call_limits();
+                        batches[i].mesh.vertices.len() + vertices.len() < max_vertices
+                            && batches[i].mesh.indices.len() + indices.len() < max_indices
                     });
                 let bi = if let Some(i) = existing {
                     i
@@ -1474,6 +1652,43 @@ impl Scene {
                 },
             );
         }
+        // Up to four sections of 2*BLEND_COUNT slots: [full | without discard]
+        // with fog, then the same without fog (levels that start without fog).
+        // Only slots that a layer uses get their own pipeline; the rest repeat
+        // the full slot so every section can be indexed the same way.
+        let fogless = fogless_shaders() && atmosphere.distance.w <= 0. && atmosphere.volumes.is_empty();
+        if solid_shaders() || fogless {
+            let used = |i: usize, solid: bool| {
+                batches.iter().chain(&sky_props).any(|b| {
+                    b.layers
+                        .iter()
+                        .any(|l| l.material == i && (!solid || l.spec.alpha_test == 0))
+                })
+            };
+            let sections: &[(bool, bool)] = if fogless {
+                &[(false, true), (true, false), (false, false)]
+            } else {
+                &[(false, true)]
+            };
+            for &(cutouts, fog) in sections {
+                for i in 0..BLEND_COUNT * 2 {
+                    let own = used(i, !cutouts) && (cutouts || solid_shaders());
+                    materials.push(if own {
+                        world_material_variant(i, cutouts, fog)?
+                    } else if !cutouts && !fog {
+                        // Without its own solid copy, the fog-free full copy.
+                        materials[BLEND_COUNT * 4 + i].clone()
+                    } else {
+                        materials[i].clone()
+                    });
+                }
+            }
+            println!(
+                "World shader copies: without discard {}, without fog {}",
+                solid_shaders(),
+                fogless
+            );
+        }
         let mut bound_materials = Vec::new();
         for material in &materials {
             if !bound_materials.iter().any(|m| Rc::ptr_eq(m, material)) {
@@ -1481,6 +1696,15 @@ impl Scene {
             }
         }
         println!("Loaded {name}: {triangles} triangles, {} batches, {animated} animated batches, {} fog volumes, distance fog {}, {} fallback images",batches.len(),atmosphere.volumes.len(),atmosphere.distance.w,missing.len());
+        let largest = batches
+            .iter()
+            .map(|b| b.mesh.vertices.len())
+            .max()
+            .unwrap_or(0);
+        println!(
+            "Draw call limit: {} vertices; largest world batch: {largest} vertices",
+            draw_call_limits().0
+        );
         Ok(Self {
             camera_portals,
             rope_shapes,
@@ -1501,8 +1725,9 @@ impl Scene {
             sky_rotation: crate::sky::rotation(name),
             sky_motion: sky_motions.remove("skycamera01"),
             sky_props,
-            sky_backdrop: (name == "fortress1")
+            sky_backdrop: (name == "fortress1" && crate::sky::fortress_remaster())
                 .then(|| Texture2D::from_rgba8(1, 1, &[0, 0, 0, 255])),
+            sky_fog: false,
         })
     }
     pub fn update_ropes(
@@ -1585,7 +1810,17 @@ impl Scene {
                         .map_or(Quat::IDENTITY, |m| m.transform(time).1))
                 .inverse();
                 let sky_transform = (0, origin - r * origin, r);
-                let plain = Atmosphere::default();
+                // Handheld: under the original far plane the sky view is
+                // fogged like the world (the Fortress flight is almost black).
+                let plain = if self.sky_fog {
+                    Atmosphere {
+                        distance: self.atmosphere.distance,
+                        ..Default::default()
+                    }
+                } else {
+                    Atmosphere::default()
+                };
+                note_fog(&plain);
                 for m in &self.bound_materials {
                     plain.apply(m, camera);
                     m.set_uniform("Fullbright", 1_f32);
@@ -1665,6 +1900,7 @@ impl Scene {
                 }
             }
         }
+        note_fog(&self.atmosphere);
         for m in &self.bound_materials {
             self.atmosphere.apply(m, camera);
             m.set_uniform("Fullbright", if fullbright { 1_f32 } else { 0. });
@@ -1761,6 +1997,9 @@ pub fn clear_view_depth() {
 /// Use the actual world layer shader, not a substitute, for cutout/sky/fog regressions.
 pub async fn check_layers(scene: &Scene) -> Result<()> {
     use anyhow::ensure;
+    // These checks apply their own fog to the materials and draw batches
+    // directly; the fog-free copies are only for frames drawn by Scene::draw.
+    FOGLESS.with(|f| f.set(false));
     scene.bind_atlas();
     for m in &scene.materials {
         m.set_uniform("SkyFade", 0_f32);

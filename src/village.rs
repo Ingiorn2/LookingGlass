@@ -56,6 +56,18 @@ struct Object {
     time: f32,
     solid: bool,
     collider: Collider,
+    /// Local corners and edges of the solid brushes, solved once; placing it
+    /// is much cheaper than rebuilding the collider from the map each step.
+    shape: crate::collision::model_shape::Template,
+}
+/// Moving pieces are placed from their cached shape (as other level movers
+/// do). LOOKING_GLASS_CACHED_SHAPES=0 rebuilds them from the map every step,
+/// as before.
+fn cached_shapes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_CACHED_SHAPES").map_or(true, |v| v.trim() != "0")
+    })
 }
 pub struct Village {
     pub cinema: cinema::Cinema,
@@ -358,6 +370,7 @@ impl Village {
                 pose,
                 time: 0.,
                 collider: Collider::model(map, model, pose.origin, pose.rotation(), true)?,
+                shape: crate::collision::model_shape::Template::brush_model(map, model)?,
             });
         }
         Ok(Self {
@@ -428,10 +441,12 @@ impl Village {
         players: &mut [&mut Player], fixed: &[Collider],
     ) -> Result<()> {
         if dt <= 0. { return Ok(()); }
+        crate::frame_profile::count("n_village_objects", self.objects.len());
         let mut remaining = dt.min(0.1);
         while remaining > 0.000001 {
             let step = remaining.min(1. / 120.);
             remaining -= step;
+            crate::frame_profile::count("n_village_substeps", 1);
             if self.hatch_open {
                 self.hatch_time = (self.hatch_time + step).min(1.);
             }
@@ -445,8 +460,16 @@ impl Village {
                     self.objects[i].time += step;
                     continue;
                 }
-                let collider = Collider::model(map, o.model, next.origin, next.rotation(), true)?;
+                crate::frame_profile::count("n_village_moves", 1);
+                let build = crate::frame_profile::part("village_collider_build");
+                let collider = if cached_shapes() {
+                    o.shape.at(next.origin, next.rotation())
+                } else {
+                    Collider::model(map, o.model, next.origin, next.rotation(), true)?
+                };
+                drop(build);
                 let solid = o.solid && !(o.name == "openthis" && self.hatch_open);
+                let dynamic = crate::frame_profile::part("village_set_dynamic");
                 world.set_dynamic(
                     fixed
                         .iter()
@@ -462,16 +485,21 @@ impl Village {
                         )
                         .collect(),
                 );
-                if !crate::moving::carry(world, &o.collider, &collider,
+                drop(dynamic);
+                let carry = crate::frame_profile::part("village_carry");
+                let carried = crate::moving::carry(world, &o.collider, &collider,
                     crate::skeletal::Transform { translation: o.pose.origin, rotation: o.pose.rotation() },
                     crate::skeletal::Transform { translation: next.origin, rotation: next.rotation() },
-                    solid, players) { continue; }
+                    solid, players);
+                drop(carry);
+                if !carried { continue; }
                 let o = &mut self.objects[i];
                 o.pose = next;
                 o.collider = collider;
                 o.time += step;
             }
         }
+        let _dynamic = crate::frame_profile::part("village_set_dynamic");
         world.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
         Ok(())
     }

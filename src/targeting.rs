@@ -52,12 +52,58 @@ pub struct Sight {
     pub direction: Vec3,
     /// None suppresses the marker for menus, performances and unavailable weapons.
     pub weapon: Option<usize>,
+    /// Handheld: Alice's shot counter. A change restarts the idle fade; None
+    /// (the co-op preview) keeps the marker at full strength.
+    pub shots: Option<u64>,
 }
+/// Handheld, from the original Player reticle update (fgame): with reticle 2
+/// (Cards, Jacks), and with reticle 3 (Mallet) when the enemy lies within
+/// this view alignment, the locked enemy gets two markers circling it in
+/// opposite phase, at the angle level.time * 8 radians.
+const ORBIT_SPEED: f32 = 8.;
+const MALLET_ALIGNMENT: f32 = 0.95;
+/// Seconds after the last shot before the marker starts fading, how much it
+/// fades per second, and its faintest strength.
+const FADE_AFTER: f32 = 10.;
+const FADE_RATE: f32 = 0.1;
+const FADE_FLOOR: f32 = 0.15;
+
+/// The enemy circled by an orbiting marker, its centre and orbit radius.
+/// The radius is the original's half entity radius (|size| / 4), the value
+/// it uses when a model sets no "reticlesize".
+fn orbit(ctx: &combat::Context<'_>, sight: &Sight, rule: Rule) -> Option<(Vec3, f32)> {
+    if !matches!(rule.kind, 2 | 3) || !sight.eye.is_finite() {
+        return None;
+    }
+    let id = crate::weapons::acquire_target(ctx, sight.eye, sight.direction)?;
+    let target = ctx.targets.iter().find(|t| t.id == id)?;
+    let from = sight.eye - Vec3::Z * 20.;
+    let aligned = (target.center - from)
+        .normalize_or_zero()
+        .dot(sight.direction.normalize_or_zero());
+    (rule.kind == 2 || aligned > MALLET_ALIGNMENT)
+        .then_some((target.center, target.half.length() * 0.5))
+}
+fn fade(idle: f32) -> f32 {
+    if idle < FADE_AFTER {
+        1.
+    } else {
+        (1. - (idle - FADE_AFTER) * FADE_RATE).max(FADE_FLOOR)
+    }
+}
+
 pub struct Pointer {
     effect: Attached,
+    /// The second marker of an orbit, opposite the first.
+    second: Attached,
     rules: Vec<Rule>,
     age: f32,
-    previous: Option<(usize, Vec3)>,
+    /// Weapon, marker position (the enemy's centre while orbiting), orbiting.
+    previous: Option<(usize, Vec3, bool)>,
+    idle: f32,
+    shots: Option<u64>,
+    /// Opacity factor currently applied to both effects.
+    strength: f32,
 }
 impl Pointer {
     pub(crate) fn visible(&self) -> bool { self.previous.is_some() }
@@ -75,10 +121,14 @@ impl Pointer {
         // saturated flare. Keep the local artwork as a subdued aiming point.
         effect.attenuate(0.1);
         Ok(Self {
+            second: effect.fork(),
             effect,
             rules,
             age: 0.,
             previous: None,
+            idle: 0.,
+            shots: None,
+            strength: 1.,
         })
     }
     pub fn draw(
@@ -89,42 +139,92 @@ impl Pointer {
         camera: Vec3,
         atmosphere: &Atmosphere,
     ) {
+        let dt = dt.clamp(0., 0.1);
+        match sight.shots {
+            Some(s) if self.shots == Some(s) => self.idle += dt,
+            Some(s) => {
+                self.shots = Some(s);
+                self.idle = 0.;
+            }
+            None => self.idle = 0.,
+        }
         let point = sight.weapon.and_then(|weapon| {
             let rule = *self.rules.get(weapon)?;
-            Some((
-                weapon,
-                rule,
-                endpoint(ctx, sight.eye, sight.direction, rule)?,
-            ))
+            if rule.kind == 0 {
+                return None;
+            }
+            match orbit(ctx, &sight, rule) {
+                Some((center, radius)) => Some((weapon, rule, center, Some(radius))),
+                None => Some((
+                    weapon,
+                    rule,
+                    endpoint(ctx, sight.eye, sight.direction, rule)?,
+                    None,
+                )),
+            }
         });
-        let Some((weapon, rule, position)) = point else {
+        let Some((weapon, rule, position, radius)) = point else {
             self.previous = None;
             self.age = 0.;
             return;
         };
+        // Locking on keeps the original marker at full strength.
+        if radius.is_some() {
+            self.idle = 0.;
+        }
+        let strength = fade(self.idle);
+        if (strength - self.strength).abs() > 0.001 {
+            let factor = strength / self.strength;
+            self.effect.scale_opacity(factor);
+            self.second.scale_opacity(factor);
+            self.strength = strength;
+        }
         // Do not leave a trail at the previous map, after a teleport, or when
         // swapping to another marker type. Ordinary small aim motion keeps it.
-        if self
-            .previous
-            .is_none_or(|(w, p)| w != weapon || p.distance(position) > 256.)
-        {
+        if self.previous.is_none_or(|(w, p, o)| {
+            w != weapon || o != radius.is_some() || p.distance(position) > 256.
+        }) {
             self.effect = self.effect.fork();
+            self.second = self.second.fork();
             self.age = 0.;
         }
-        self.previous = Some((weapon, position));
-        self.age += dt.clamp(0., 0.1);
+        self.previous = Some((weapon, position, radius.is_some()));
+        self.age += dt;
         let color = if rule.kind == 4 { "red" } else { "blue" };
-        self.effect.draw(
-            self.age,
-            0.2,
-            |_, _| crate::skeletal::Transform {
-                translation: position,
-                rotation: Quat::IDENTITY,
-            },
-            |name, _, _| name == color,
-            camera,
-            atmosphere,
-        );
+        let at = |translation| crate::skeletal::Transform {
+            translation,
+            rotation: Quat::IDENTITY,
+        };
+        match radius {
+            Some(r) => {
+                let offset =
+                    |t: f32| vec3((t * ORBIT_SPEED).sin() * r, (t * ORBIT_SPEED).cos() * r, 0.);
+                self.effect.draw(
+                    self.age,
+                    0.2,
+                    |t, _| at(position + offset(t)),
+                    |name, _, _| name == color,
+                    camera,
+                    atmosphere,
+                );
+                self.second.draw(
+                    self.age,
+                    0.2,
+                    |t, _| at(position - offset(t)),
+                    |name, _, _| name == color,
+                    camera,
+                    atmosphere,
+                );
+            }
+            None => self.effect.draw(
+                self.age,
+                0.2,
+                |_, _| at(position),
+                |name, _, _| name == color,
+                camera,
+                atmosphere,
+            ),
+        }
     }
 }
 
@@ -172,6 +272,7 @@ pub async fn render_check(assets: &mut Assets) -> Result<()> {
                         eye: vec3(0., 0., 48.),
                         direction: Vec3::X,
                         weapon,
+                        shots: None,
                     },
                     0.1,
                     camera.position,
@@ -235,6 +336,48 @@ mod tests {
             endpoint(&ctx, Vec3::ZERO, Vec3::Y, rule),
             Some(Vec3::Y * 900.)
         );
+    }
+    #[test]
+    fn idle_marker_fades_like_the_original_after_ten_seconds() {
+        assert_eq!(fade(0.), 1.);
+        assert_eq!(fade(9.9), 1.);
+        assert!((fade(15.) - 0.5).abs() < 1e-6);
+        assert_eq!(fade(60.), FADE_FLOOR);
+    }
+    #[test]
+    fn cards_circle_the_locked_enemy_and_the_mallet_only_when_aligned() {
+        let world = World::fixture(&[]);
+        let targets = [combat::Target {
+            id: 3,
+            center: vec3(300., 120., 28.),
+            half: vec3(16., 16., 36.),
+        }];
+        let ctx = combat::Context {
+            world: &world,
+            targets: &targets,
+        };
+        let sight = Sight {
+            eye: vec3(0., 0., 48.),
+            direction: Vec3::X,
+            weapon: Some(1),
+            shots: None,
+        };
+        let cards = Rule {
+            kind: 2,
+            range: 3000.,
+        };
+        let (center, radius) = orbit(&ctx, &sight, cards).unwrap();
+        assert_eq!(center, targets[0].center);
+        assert!((radius - targets[0].half.length() * 0.5).abs() < 1e-4);
+        // About 22 degrees off: inside the 90-degree cone, outside the mallet's.
+        let mallet = Rule { kind: 3, ..cards };
+        assert!(orbit(&ctx, &sight, mallet).is_none());
+        let ahead = Sight {
+            direction: (targets[0].center - vec3(0., 0., 28.)).normalize(),
+            ..sight
+        };
+        assert!(orbit(&ctx, &ahead, mallet).is_some());
+        assert!(orbit(&ctx, &sight, Rule { kind: 1, ..cards }).is_none());
     }
     #[test]
     fn reads_primary_weapon_rules_without_using_alternate_or_comments() {

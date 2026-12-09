@@ -1718,6 +1718,13 @@ impl Actor {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
+        // Handheld: every map script turns its Cheshire Cats' AI off and only
+        // gives them "headwatch $player"; none ever turns a cat's body. The
+        // cat keeps the angle of its map entity or warp node and follows
+        // Alice with its head alone (see story_pose and facial::Watch).
+        if self.spawn.model == "c_cheshire" {
+            return;
+        }
         let delta = eye - self.target();
         if delta.truncate().length_squared() < 0.01 {
             return;
@@ -4483,6 +4490,18 @@ mod tests {
             .actor_footing(Vec3::new(70., 0., -1.), center, half, 20.)
             .unwrap();
         assert!((0. ..=crate::collision::SKIN + 0.001).contains(&p.z));
+    }
+    #[test]
+    fn cheshire_cats_keep_their_body_angle_while_alice_moves() {
+        let mut a = actor();
+        a.spawn.model = "c_cheshire".into();
+        a.yaw = 1.;
+        let open = World::fixture(&[]);
+        for _ in 0..120 {
+            a.face(1. / 60., &open, vec3(-300., 40., 32.), true);
+            a.face(1. / 60., &open, vec3(-300., 40., 32.), false);
+        }
+        assert_eq!(a.yaw, 1.);
     }
     #[test]
     fn attentive_facing_turns_toward_alice_during_dialogue_without_advancing_ai() {

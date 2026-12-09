@@ -264,6 +264,15 @@ struct Sequence {
     lines: Vec<Line>,
 }
 impl Sequence {
+    /// Handheld: the original thread's wait before its first line, while the
+    /// Cat appears (Exit_Cat_Thread wait( 1 ); Climb_Cat_Thread wait( 1 ) twice).
+    fn lead(&self) -> f32 {
+        match self.id.as_str() {
+            "Exit_Cat_Thread" => 1.,
+            "Climb_Cat_Thread" => 2.,
+            _ => 0.,
+        }
+    }
     fn pause_after_line(&self, index: usize) -> f32 {
         if matches!(self.id.as_str(), crate::levels::wchess2::TALK | crate::levels::wchess2::LAST) { return 1.; }
         if self.id == crate::levels::garden4::TALK {
@@ -272,6 +281,29 @@ impl Sequence {
         if self.id == crate::levels::garden4::END { return 0.2; }
         if self.id == "Torchgnome3_Dialog_part2" && index < 6 {
             return crate::village::cinema::gnome3::PAUSES[index];
+        }
+        // Handheld: the village scripts' own waitForDialog delays.
+        match self.id.as_str() {
+            // Rabbit's line, then Gvillage_Start_Dialog.
+            "entry" => return [1., 0.5, 1., 0.5, 1., 1.][index.min(5)],
+            "knife_cat" => return 1.,
+            // The Gnome runs off straight after his last line; the Bridge
+            // Cat's line ends with waitForDialog( $bridge_cat, 1 ).
+            "Torchgnome1_Dialog" => return [1., 1., 0., 1.][index.min(3)],
+            // gt2001 .3, alcz1005 1, gt2002 .2, alcz1006 1, Essence Cat 1.
+            "Torchgnome2_Dialog" => return [0.3, 1., 0.2, 1., 1.][index.min(4)],
+            // catz106 .2, alcz1010 .5, catz107 0 (after the reviewed six).
+            "Torchgnome3_Dialog_part2" => return [0.2, 0.5, 0.][(index - 6).min(2)],
+            // gt4001 1, alcz1011 1, gt4002 .2 (then the scene waits 2.5 s).
+            "Torchgnome4_Dialog" => return [1., 1., 0.2][index.min(2)],
+            // Pandemonium_Persue_Dialog; after alcz1015 also the 0.5 s fade
+            // and wait before the key shot.
+            "Elder_Gnome1_Warn_Thread" => {
+                return [0.3, 0.2, 1., 1., 0.3, 0.2, 0.2, 1., 1.][index.min(8)]
+            }
+            // The airship talk: the Gnome's line runs straight into Alice's.
+            "Fortress1_Start" => return [0., 2., 0., 0.][index.min(3)],
+            _ => {}
         }
         if self.id == crate::levels::garden1::TURTLE {
             return [0.5, 0.3, 0.4, 0.2, 0.4][index.min(4)];
@@ -309,6 +341,13 @@ struct Playing {
     index: usize,
     elapsed: f32,
     started: bool,
+    /// Time spent in the sequence's lead before its first line.
+    lead: f32,
+}
+impl Playing {
+    fn leading(&self) -> bool {
+        !self.started && self.index == 0 && self.lead < self.sequence.lead() - 1e-4
+    }
 }
 #[derive(Default)]
 pub struct Story {
@@ -402,6 +441,8 @@ impl Story {
                 index: *index,
                 elapsed: *elapsed,
                 started: false,
+                // A restored line resumes at once; the lead belongs to a fresh start.
+                lead: f32::MAX,
             })
         } else {
             None
@@ -567,6 +608,11 @@ impl Story {
             // Repeatable Gnome talk does not replay the one-time Cat cutaway.
             sequence.lines.truncate(4);
         }
+        if replay && self.map == "gvillage" && event == "Torchgnome1_Dialog" {
+            // Nor the Bridge Cat, which the original removes afterwards.
+            sequence.lines.truncate(3);
+        }
+        crate::timeline::event("beat", event);
         self.queue.push_back(sequence);
         true
     }
@@ -629,6 +675,7 @@ impl Story {
             index,
             elapsed,
             started: false,
+            lead: f32::MAX,
         });
         true
     }
@@ -701,7 +748,13 @@ impl Story {
         }
     }
     pub fn line(&self) -> Option<&Line> {
-        self.current.as_ref().map(|p| &p.sequence.lines[p.index])
+        self.current.as_ref().filter(|p| !p.leading()).map(|p| &p.sequence.lines[p.index])
+    }
+    /// Time left in the current line and its pause.
+    pub fn remaining(&self) -> Option<f32> {
+        self.current.as_ref().map(|p| {
+            p.sequence.lines[p.index].duration + p.sequence.pause_after_line(p.index) - p.elapsed
+        })
     }
     /// Read-only replicated voice position; clients never tick dialogue locally.
     pub(crate) fn voice_position(&self) -> Option<(&str, usize, &str, f32)> {
@@ -725,6 +778,7 @@ impl Story {
     pub fn cast(&self) -> Vec<&str> {
         self.current
             .as_ref()
+            .filter(|p| !p.leading())
             .map(|p| p.sequence.lines.iter().map(|l| l.actor.as_str()).collect())
             .unwrap_or_default()
     }
@@ -734,7 +788,9 @@ impl Story {
         if dt <= 0. || !dt.is_finite() {
             return false;
         }
-        if let Some(p) = &mut self.current {
+        if let Some(p) = self.current.as_mut().filter(|p| p.leading()) {
+            p.lead += dt.min(0.25);
+        } else if let Some(p) = &mut self.current {
             let end = p.sequence.lines[p.index].duration + p.sequence.pause_after_line(p.index);
             p.elapsed = (p.elapsed + dt.min(0.25)).min(end);
             if advance && p.started {
@@ -761,10 +817,11 @@ impl Story {
                 index: 0,
                 elapsed: 0.,
                 started: false,
+                lead: 0.,
             });
         }
         if let Some(p) = &mut self.current {
-            if !p.started {
+            if !p.started && !p.leading() {
                 p.started = true;
                 return true;
             }
@@ -775,6 +832,7 @@ impl Story {
         let had_line = self.line().is_some();
         if self.tick(dt, advance) {
             if let Some(line) = self.line() {
+                crate::timeline::event("line", &line.path);
                 audio.speak_from(
                     assets,
                     &line.path,

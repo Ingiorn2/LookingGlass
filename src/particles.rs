@@ -1164,6 +1164,16 @@ impl Attached {
         }
     }
     /// Attenuate this instance without changing shared materials or other effects.
+    /// Handheld: multiply every emitter's opacity by `factor`, which may be
+    /// above 1 to undo an earlier scale (the aim marker's idle fade).
+    pub(crate) fn scale_opacity(&mut self, factor: f32) {
+        if !factor.is_finite() || factor <= 0. {
+            return;
+        }
+        for e in &mut self.steam.emitters {
+            e.spec.alpha = (e.spec.alpha * factor).clamp(0., 1.);
+        }
+    }
     pub(crate) fn attenuate(&mut self, opacity: f32) {
         for e in &mut self.steam.emitters {
             e.spec.alpha *= opacity.clamp(0., 1.);

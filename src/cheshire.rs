@@ -323,6 +323,7 @@ fn place(world: &World, feet: Vec3, yaw: f32) -> Option<Transform> {
 pub struct Art {
     model: crate::npc::Puppet,
     material: crate::character::SkinMaterial,
+    watch: crate::facial::Watch,
 }
 impl Art {
     pub fn load(assets: &mut Assets) -> Result<Self> {
@@ -335,10 +336,26 @@ impl Art {
                 &specs,
             )?,
             material: crate::character::skin_material()?,
+            watch: Default::default(),
         })
     }
     pub fn story_pose(&mut self, story: &Story) {
         self.model.mouth(story.mouth(&["summoned_cheshire"]));
+    }
+    /// Handheld: the original summon (fgame CheshireCatHelp) spawns the cat
+    /// with its yaw toward Alice, turns its AI off and sends it
+    /// "headwatch $player". The body keeps that first yaw; the head follows
+    /// Alice while she moves.
+    pub fn watch(&mut self, hints: &Hints, dt: f32, eye: Vec3) {
+        let Some(transform) = hints.appearance.as_ref().and_then(|a| a.transform) else {
+            self.watch = Default::default();
+            self.model.watch(Default::default());
+            return;
+        };
+        let head = transform.translation + Vec3::Z * 32.;
+        self.watch
+            .update(dt, Some(transform.rotation.conjugate() * (eye - head)));
+        self.model.watch(self.watch.clone());
     }
     pub fn draw(
         &mut self,

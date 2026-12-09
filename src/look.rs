@@ -9,6 +9,45 @@ pub struct MouseLook {
     previous: Option<Vec2>,
     pub sensitivity: f32,
     pub inverted: bool,
+    stick: StickSpeed,
+}
+/// Handheld launchers (PortMaster's gptokeyb) turn the right stick into mouse
+/// motion: whole counts every 16 ms, in proportion to tilt, so slight tilts
+/// already turn fast. LOOKING_GLASS_STICK_LOOK="<counts per second at full
+/// tilt>,<power>" makes turning follow tilt to that power instead (2: half
+/// tilt turns at a quarter of full speed); full tilt keeps its speed.
+fn stick_curve() -> Option<(f32, f32)> {
+    static CURVE: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    *CURVE.get_or_init(|| {
+        let value = std::env::var("LOOKING_GLASS_STICK_LOOK").ok()?;
+        let (full, power) = value.split_once(',')?;
+        let full = full.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.)?;
+        let power = power.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v >= 1.)?;
+        println!("Stick look curve: power {power}, full tilt {full} counts/s");
+        Some((full, power))
+    })
+}
+/// Smoothed speed of the incoming motion, which tells how far the stick is
+/// tilted; the count of 16 ms steps per frame varies, so one frame alone is
+/// too noisy. `peak` adapts full tilt upward (at most threefold) if motion
+/// arrives faster than configured, e.g. through pointer acceleration. Frames
+/// over a quarter second (loading) are skipped: their motion piles up and
+/// would read as a very fast stick.
+#[derive(Default)]
+struct StickSpeed {
+    rate: f32,
+    peak: f32,
+}
+impl StickSpeed {
+    fn gain(&mut self, delta: Vec2, dt: f32, full: f32, power: f32) -> f32 {
+        if dt > 0.001 && dt <= 0.25 {
+            let blend = 1. - (-dt / 0.1).exp();
+            self.rate += (delta.length() / dt - self.rate) * blend;
+            self.peak = self.peak.max(self.rate.min(full * 3.));
+        }
+        let tilt = (self.rate / full.max(self.peak)).clamp(0., 1.);
+        tilt.powf(power - 1.)
+    }
 }
 impl MouseLook {
     pub fn update(&mut self, capture: bool, yaw: &mut f32, pitch: &mut f32) {
@@ -22,7 +61,10 @@ impl MouseLook {
         // conversion so sensitivity stays independent of window size and display scale.
         let (x, y) = mouse_position();
         let position = vec2(x, y) * miniquad::window::dpi_scale();
-        let delta = sample_motion(&mut self.previous, position, capture);
+        let mut delta = sample_motion(&mut self.previous, position, capture);
+        if let Some((full, power)) = stick_curve() {
+            delta *= self.stick.gain(delta, get_frame_time(), full, power);
+        }
         let sensitivity = if self.sensitivity > 0. {
             self.sensitivity
         } else {
@@ -86,6 +128,37 @@ pub fn window_focused() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stick_curve_slows_small_tilts_and_keeps_full_speed() {
+        // 60 fps frames; full tilt is 420 counts per second here.
+        let settle = |counts_per_frame: f32| {
+            let mut s = StickSpeed::default();
+            let mut gain = 0.;
+            for _ in 0..120 {
+                gain = s.gain(vec2(counts_per_frame, 0.), 1. / 60., 420., 2.);
+            }
+            gain
+        };
+        assert!((settle(7.) - 1.).abs() < 0.01);
+        assert!((settle(3.5) - 0.5).abs() < 0.01);
+        assert!(settle(1.) < 0.15);
+        // Faster motion than configured raises full tilt instead of clamping.
+        let mut s = StickSpeed::default();
+        for _ in 0..120 {
+            s.gain(vec2(14., 0.), 1. / 60., 420., 2.);
+        }
+        let mut gain = 0.;
+        for _ in 0..120 {
+            gain = s.gain(vec2(7., 0.), 1. / 60., 420., 2.);
+        }
+        assert!((gain - 0.5).abs() < 0.01);
+        // A loading hitch piles motion into one long frame; it is ignored.
+        let mut s = StickSpeed::default();
+        s.gain(vec2(500., 0.), 3., 420., 2.);
+        assert_eq!(s.peak, 0.);
+        // Still stick: no motion, nothing to scale.
+        assert_eq!(StickSpeed::default().gain(Vec2::ZERO, 1. / 60., 420., 2.), 0.);
+    }
     #[test]
     fn release_and_recapture_ignore_absolute_cursor_jumps() {
         let mut previous = None;

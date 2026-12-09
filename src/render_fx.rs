@@ -32,6 +32,9 @@ pub struct Pass {
     pub model: bool,
     pub appearance: Appearance,
     pub filter_fade: f32,
+    /// The blend only adds to the screen (see render::adds_only), so the
+    /// order among such surfaces does not change the picture.
+    pub additive: bool,
 }
 struct Group {
     passes: Vec<Pass>,
@@ -50,6 +53,9 @@ struct Frame {
     dropped: usize,
     retained: Vec<(Rc<Material>, Option<Texture2D>)>,
     projection: Option<Mat4>,
+    /// A narrower view for rejecting geometry only, when just part of the
+    /// image can ever be seen (a portal view drawn under a scissor).
+    cull: Option<Mat4>,
 }
 thread_local! {
     static FRAME: RefCell<Frame> = RefCell::default();
@@ -77,6 +83,18 @@ pub fn projection() -> Option<Mat4> {
 /// including reflected cameras with an oblique aperture plane.
 pub(crate) fn set_projection(matrix: Mat4) {
     FRAME.with(|f| f.borrow_mut().projection = Some(matrix));
+}
+/// Rejects geometry against `matrix` instead of the view's projection until
+/// the next `begin`; level-of-detail choices keep using the projection.
+pub(crate) fn set_cull(matrix: Option<Mat4>) {
+    FRAME.with(|f| f.borrow_mut().cull = matrix);
+}
+/// The matrix that decides whether geometry can be on screen.
+pub(crate) fn cull_projection() -> Option<Mat4> {
+    FRAME.with(|f| {
+        let f = f.borrow();
+        f.cull.or(f.projection)
+    })
 }
 pub fn projected_error(center: Vec3, radius: f32, error: f32) -> f32 {
     FRAME.with(|f| {
@@ -134,6 +152,61 @@ fn same_style(a: &Pass, b: &Pass) -> bool {
         && a.model == b.model
         && a.appearance == b.appearance
         && a.filter_fade == b.filter_fade
+}
+/// Whether a box of half-size `radius` around `center` may be on screen in
+/// the current view; true when no view projection is known.
+pub fn maybe_visible(center: Vec3, radius: f32) -> bool {
+    FRAME.with(|f| {
+        let f = f.borrow();
+        let Some(m) = f.cull.or(f.projection) else {
+            return true;
+        };
+        let corners: [Vec4; 8] = std::array::from_fn(|i| {
+            let corner = center
+                + vec3(
+                    if i & 1 == 0 { -radius } else { radius },
+                    if i & 2 == 0 { -radius } else { radius },
+                    if i & 4 == 0 { -radius } else { radius },
+                );
+            m * corner.extend(1.)
+        });
+        !(0..3).any(|axis| {
+            corners.iter().all(|p| p[axis] < -p.w) || corners.iter().all(|p| p[axis] > p.w)
+        })
+    })
+}
+/// Within each stretch of back-to-front order where every triangle only adds
+/// light to the screen, puts triangles of the same look next to each other, so
+/// that they go to the graphics chip as one draw instead of many. Adding is
+/// order-independent and these surfaces do not write depth, so the picture
+/// stays the same. Particles of several emitters that overlap on screen are
+/// the usual case. LOOKING_GLASS_DIAG=strict_order keeps the plain order.
+fn group_additive_runs(order: &mut [(f32, usize, usize)], groups: &[Group]) {
+    use std::hash::{Hash, Hasher};
+    let keys: Vec<Option<(usize, u64)>> = groups
+        .iter()
+        .map(|g| match g.passes.as_slice() {
+            [p] if p.additive => {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                p.mesh.texture.as_ref().map(Texture2D::raw_miniquad_id).hash(&mut h);
+                Some((Rc::as_ptr(&p.material) as usize, h.finish()))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut start = 0;
+    while start < order.len() {
+        if keys[order[start].1].is_none() {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < order.len() && keys[order[end].1].is_some() {
+            end += 1;
+        }
+        order[start..end].sort_by_key(|&(_, g, t)| (keys[g], g, t));
+        start = end;
+    }
 }
 fn outside(points: [Vec4; 3]) -> bool {
     (0..3).any(|axis| points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w))
@@ -195,6 +268,9 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
         });
         return;
     }
+    if crate::frame_profile::enabled() {
+        crate::frame_profile::count(transparent_source(), passes[0].mesh.indices.len() / 3);
+    }
     FRAME.with(|f| {
         let mut f = f.borrow_mut();
         let count = passes.iter().map(|p| p.mesh.vertices.len()).sum::<usize>();
@@ -206,6 +282,18 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
         f.groups.push(Group { passes });
     });
 }
+/// Which part of the frame is queueing transparent triangles (for the
+/// profile): the phase after the one marked last.
+fn transparent_source() -> &'static str {
+    match crate::frame_profile::last_phase() {
+        "p08_scene_prepare" => "n_tq_world",
+        "p09a_scene" => "n_tq_actors",
+        "p09b_alice_npcs" => "n_tq_level_art",
+        "p09c1_level_art" | "p09c2_impacts" => "n_tq_pickups",
+        "p09c3_power_pickups" => "n_tq_effects",
+        _ => "n_tq_other",
+    }
+}
 pub fn finish() -> (usize, usize) {
     let (groups, camera, direction, dropped, projection) = FRAME.with(|f| {
         let mut f = f.borrow_mut();
@@ -214,9 +302,20 @@ pub fn finish() -> (usize, usize) {
             f.camera,
             f.direction,
             f.dropped,
-            f.projection,
+            f.cull.or(f.projection),
         )
     });
+    if crate::frame_profile::diag("no_transparent") {
+        // Benchmark experiment: drop every transparent surface and effect.
+        drop(groups);
+        FRAME.with(|f| {
+            let mut f = f.borrow_mut();
+            f.active = false;
+            f.retained.clear();
+        });
+        gl_use_default_material();
+        return (0, dropped);
+    }
     // Sorting triangles rather than whole objects fixes effects on opposite sides
     // of one water surface. All layers of a triangle stay in authored order.
     let mut order = Vec::new();
@@ -241,6 +340,11 @@ pub fn finish() -> (usize, usize) {
         }
     }
     order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    crate::frame_profile::count("n_transparent_triangles", order.len());
+    if !crate::frame_profile::diag("strict_order") {
+        group_additive_runs(&mut order, &groups);
+    }
+    let mut runs = 0;
     crate::render::depth_read_only(|| {
         let mut start = 0;
         while start < order.len() {
@@ -266,6 +370,7 @@ pub fn finish() -> (usize, usize) {
                     );
                 }
                 let indices = (0..vertices.len() as u16).collect();
+                runs += 1;
                 draw_pass(
                     &Pass {
                         cutout_reference: p.cutout_reference,
@@ -283,6 +388,7 @@ pub fn finish() -> (usize, usize) {
                         model: p.model,
                         appearance: p.appearance,
                         filter_fade: p.filter_fade,
+                        additive: p.additive,
                     },
                     None,
                 );
@@ -297,11 +403,13 @@ pub fn finish() -> (usize, usize) {
                 indices.extend_from_slice(&passes[0].mesh.indices[t * 3..t * 3 + 3]);
             }
             for p in passes {
+                runs += 1;
                 draw_pass(p, Some(&indices));
             }
             start = end;
         }
     });
+    crate::frame_profile::count("n_transparent_draws", runs);
     unsafe {
         get_internal_gl().flush();
     }
@@ -372,6 +480,7 @@ fn pass_at(
         model,
         appearance,
         filter_fade: 0.,
+        additive: crate::render::adds_only(stage.blend),
     })
 }
 pub fn effect(mesh: &Mesh, blend: Blend) {

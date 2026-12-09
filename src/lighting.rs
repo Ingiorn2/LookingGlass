@@ -46,6 +46,7 @@ pub fn uniforms() -> Vec<UniformDesc> {
                 UniformDesc::new(&format!("FxColor{i}"), UniformType::Float4),
             ]
         })
+        .chain([UniformDesc::new("FxAny", UniformType::Float1)])
         .collect()
 }
 pub fn fragment(source: &str) -> String {
@@ -53,29 +54,42 @@ pub fn fragment(source: &str) -> String {
     for i in 0..8 {
         s += &format!("uniform vec4 FxLight{i}; uniform vec4 FxColor{i};\n");
     }
-    s += "vec3 dynamicLight(vec3 position){vec3 light=vec3(0.0);\n";
+    // FxAny is 1 exactly when some FxColor.w is set. With no light set, the
+    // eight small ifs still cost about 4 ms a frame on the RG35XX H (benchmark
+    // experiment no_lights); one branch around them all can skip that work.
+    s += "uniform float FxAny;\n";
+    s += "vec3 dynamicLight(vec3 position){vec3 light=vec3(0.0);\nif(FxAny>0.5){\n";
     for i in 0..8 {
         s+=&format!("if(FxColor{i}.w>0.5)light+=FxColor{i}.rgb*max(0.0,1.0-distance(position,FxLight{i}.xyz)/max(FxLight{i}.w,0.001));\n");
     }
-    s += "return light;}\n";
+    s += "}\nreturn light;}\n";
     source.replace("// LIGHTS", &s)
 }
 pub fn apply(material: &Material, model: bool, enabled: bool) {
     LIGHTS.with(|lights| {
         let lights = lights.borrow();
+        // Called for every draw; fixed names avoid building sixteen strings.
+        const POSITIONS: [&str; 8] = [
+            "FxLight0", "FxLight1", "FxLight2", "FxLight3", "FxLight4", "FxLight5", "FxLight6",
+            "FxLight7",
+        ];
+        const COLORS: [&str; 8] = [
+            "FxColor0", "FxColor1", "FxColor2", "FxColor3", "FxColor4", "FxColor5", "FxColor6",
+            "FxColor7",
+        ];
+        let mut any = false;
         for i in 0..8 {
             let light = lights
                 .get(i)
                 .filter(|l| enabled && (model || !l.only_models));
+            any |= light.is_some();
             material.set_uniform(
-                &format!("FxLight{i}"),
+                POSITIONS[i],
                 light.map_or(Vec4::ZERO, |l| l.position.extend(l.radius)),
             );
-            material.set_uniform(
-                &format!("FxColor{i}"),
-                light.map_or(Vec4::ZERO, |l| l.color.extend(1.)),
-            );
+            material.set_uniform(COLORS[i], light.map_or(Vec4::ZERO, |l| l.color.extend(1.)));
         }
+        material.set_uniform("FxAny", if any { 1_f32 } else { 0. });
     });
 }
 pub fn load_art(assets: &mut Assets) -> Result<()> {

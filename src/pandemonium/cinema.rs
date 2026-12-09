@@ -62,7 +62,21 @@ pub struct State {
     pub return_done: bool,
     pub home: Vec3,
     pub home_set: bool,
+    /// Handheld: time left in the current line and its pause (from Story).
+    #[serde(skip)]
+    pub remaining: f32,
+    /// Handheld: clock of the Elder Gnome's disappearance, which the original
+    /// plays in gameplay after the scene (OG1_Disappear). Not saved: a loaded
+    /// game never replays it.
+    #[serde(skip, default = "vanish_over")]
+    pub vanish: f32,
 }
+fn vanish_over() -> f32 {
+    f32::MAX
+}
+/// Handheld: Elder_Gnome1_Warn_Thread opens with cam_fadeout( .5 ) over the
+/// gameplay view and wait( .5 ) before its camera and first line.
+pub const WARNING_LEAD: f32 = 0.5;
 impl State {
     pub fn fresh() -> Self {
         Self {
@@ -71,6 +85,7 @@ impl State {
         }
     }
     pub fn start(&mut self, beat: Beat) {
+        crate::timeline::event("scene", &format!("pandemonium {beat:?}"));
         self.beat = Some(beat);
         self.time = 0.;
         self.shot = 0;
@@ -242,6 +257,7 @@ impl Pandemonium {
             Some(Beat::BoardShip | Beat::Flight) => DEPARTURE,
             _ => return,
         };
+        s.remaining = story.remaining().unwrap_or(0.);
         if let Some((line, time)) = story.progress(event) {
             s.line = line;
             s.line_time = time;
@@ -269,7 +285,11 @@ impl Pandemonium {
     }
     pub fn dialogue_complete(&mut self, name: &str) {
         if name == WARNING && self.state.cinema.beat == Some(Beat::Warning) {
+            // Handheld: the key shot runs on under the closing white fade.
+            let (shot, time) = (self.state.cinema.shot, self.state.cinema.shot_time);
             self.state.cinema.start(Beat::Vanish);
+            self.state.cinema.shot = shot;
+            self.state.cinema.shot_time = time;
         }
         if name == DEPARTURE && self.state.departure {
             self.state.dialogue_done = true;
@@ -283,6 +303,7 @@ impl Pandemonium {
         player.script_facing = std::f32::consts::PI;
         self.state.cinema.warning_done = true;
         self.state.cinema.beat = None;
+        self.state.cinema.vanish = 0.;
         self.release_control(player);
     }
     fn finish_return(&mut self, player: &mut Player) {
@@ -350,6 +371,9 @@ impl Pandemonium {
     }
     pub(super) fn advance_cinema(&mut self, dt: f32, player: &mut Player) {
         let s = &mut self.state.cinema;
+        if s.warning_done && s.vanish < 60. {
+            s.vanish += dt;
+        }
         if s.beat.is_none() {
             return;
         }
@@ -360,11 +384,11 @@ impl Pandemonium {
         s.time += dt;
         s.shot_time += dt;
         match s.beat {
+            Some(Beat::Warning) if s.time < WARNING_LEAD => {}
             Some(Beat::Warning | Beat::Vanish) => {
                 player.feet = self.cinema.at("elder_gnome1_player_node2");
-                if s.beat == Some(Beat::Vanish)
-                    && s.time >= self.cinema.duration("c_gnomeold", "vanish01") + 2.5
-                {
+                // Handheld: cam_fadeout( .5 ), wait( .5 ), End_Cinematic_Fast.
+                if s.beat == Some(Beat::Vanish) && s.time >= 0.5 {
                     self.finish_warning(player);
                 }
             }
@@ -393,15 +417,16 @@ impl Pandemonium {
         let s = &self.state.cinema;
         let data = &self.cinema;
         match s.beat {
+            Some(Beat::Warning) if s.time < WARNING_LEAD => None,
             Some(Beat::Warning) => Some(
                 data.tracks[match s.shot {
                     0 => "elder_gnome1_cam_path1",
                     1 => "gnome_sad1",
                     _ => "pand_key_p1",
                 }]
-                .sample(s.shot_time),
+                .sample(if s.shot == 0 { s.shot_time - WARNING_LEAD } else { s.shot_time }),
             ),
-            Some(Beat::Vanish) => Some(data.tracks["elder_gnome1_cam_path1"].sample(0.)),
+            Some(Beat::Vanish) => Some(data.tracks["pand_key_p1"].sample(s.shot_time)),
             Some(Beat::Return) => Some(data.tracks["gnome_leavep1"].sample((s.time - 0.5).max(0.))),
             Some(Beat::BoardShip) => Some(data.tracks["pand_endsp1"].sample(s.time)),
             Some(Beat::Landing) => Some(
@@ -473,12 +498,29 @@ impl Pandemonium {
         let s = &self.state.cinema;
         if let Some(beat) = s.beat {
             let end = match beat {
-                Beat::Vanish => Some(self.cinema.duration("c_gnomeold", "vanish01") + 2.5),
+                Beat::Vanish => Some(0.5),
                 Beat::Return => Some(self.cinema.return_duration()),
                 Beat::Landing => Some(9.5 - self.rail_times[90] + self.cinema.end_camera_time),
                 _ => None,
             };
             let out = end.map_or(0., |end| ((s.time - end + 0.5) / 0.5).clamp(0., 1.));
+            if beat == Beat::Vanish {
+                return out;
+            }
+            if beat == Beat::Warning {
+                // Handheld: white fade-out of the gameplay view, then fade-in
+                // on the first shot; before the key shot (line 8) the script
+                // fades out after Alice's line and in again with the cut.
+                return if s.time < WARNING_LEAD {
+                    s.time / WARNING_LEAD
+                } else if s.line == 7 && s.remaining < 0.5 {
+                    ((0.5 - s.remaining) / 0.5).clamp(0., 1.)
+                } else if s.line == 8 && s.line_time < 0.5 {
+                    1. - s.line_time / 0.5
+                } else {
+                    (1. - (s.time - WARNING_LEAD) / 0.5).clamp(0., 1.)
+                };
+            }
             (1. - s.time / 0.5).clamp(0., 1.).max(out)
         } else if self.state.cart == Cart::Boarding {
             (1. - self.state.time).clamp(0., 1.)
@@ -561,10 +603,12 @@ impl Art {
         self.pipe_pose = None;
         let s = &p.state.cinema;
         let d = &p.cinema;
-        if matches!(s.beat, Some(Beat::Warning | Beat::Vanish)) {
+        // Handheld: the scene's performers start with its first shot.
+        let acting = if s.beat == Some(Beat::Warning) { s.time - WARNING_LEAD } else { s.time };
+        if matches!(s.beat, Some(Beat::Warning | Beat::Vanish)) && acting >= 0. {
             let (clip, time, looping) = d.acting(
                 "alice",
-                s.time,
+                acting,
                 &[
                     ("idle_stand", Some(4.)),
                     ("idle_stand_rocktoes", Some(5.)),
@@ -583,13 +627,17 @@ impl Art {
                 fullbright,
             );
         }
-        if !s.warning_done {
+        let vanish01 = d.duration("c_gnomeold", "vanish01");
+        let vanishing = s.warning_done && s.vanish < vanish01 + 2.5;
+        if !s.warning_done || vanishing {
             let (clip, time, looping, scale, position, yaw) = if s.beat == Some(Beat::Vanish) {
-                let duration = d.duration("c_gnomeold", "vanish01");
-                if s.time < duration {
+                ("idle", s.time, true, 1., d.at("elder_gnome1_node3"), 0.)
+            } else if vanishing {
+                let duration = vanish01;
+                if s.vanish < duration {
                     (
                         "vanish01",
-                        s.time,
+                        s.vanish,
                         false,
                         1.,
                         d.at("elder_gnome1_node3"),
@@ -598,9 +646,9 @@ impl Art {
                 } else {
                     (
                         "vanish02",
-                        s.time - duration,
+                        s.vanish - duration,
                         true,
-                        (1. - (s.time - duration) / 2.5).max(0.),
+                        (1. - (s.vanish - duration) / 2.5).max(0.),
                         d.at("elder_gnome1_node3"),
                         0.,
                     )
@@ -608,7 +656,7 @@ impl Art {
             } else if s.beat == Some(Beat::Warning) {
                 let (c, t, l) = d.acting(
                     "c_gnomeold",
-                    s.time,
+                    acting.max(0.),
                     &[
                         ("pipetalk02", None),
                         ("idle", Some(9.)),

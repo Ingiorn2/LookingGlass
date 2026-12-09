@@ -388,7 +388,13 @@ impl Animation {
                 }
             })
             .collect();
-        let sum: f32 = weights.iter().sum();
+        let mut sum: f32 = weights.iter().sum();
+        let mut weights = weights;
+        // Handheld: back-pedal clips travel along -X; pace them by that.
+        if !vertical && sum < 0.001 {
+            weights = self.frames.iter().map(|f| (-f.delta.x).max(0.)).collect();
+            sum = weights.iter().sum();
+        }
         let travel = if vertical { sum } else { self.distance };
         if sum < 0.001 || travel < 0.001 {
             return time;

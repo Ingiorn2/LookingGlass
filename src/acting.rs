@@ -23,7 +23,7 @@ pub const IDLE_FAMILIES: [&str; 11] = [
     "idle_base_01_play",
     "idle_base_01_play",
 ];
-const EXTRA: [&str; 10] = [
+const EXTRA: [&str; 12] = [
     "ready_2_base01",
     "idle_base_01",
     "talk_01",
@@ -34,6 +34,9 @@ const EXTRA: [&str; 10] = [
     "talk_gnomes_02",
     "talk_gnomes_03",
     "pain_front",
+    // Handheld: SMALL_PAIN in global/alice_torso.st.
+    "pain_left",
+    "pain_right",
 ];
 
 type Commands = crate::animation_events::Model;
@@ -64,6 +67,11 @@ pub struct Acting {
     dialogue: Option<String>,
     health: Option<f32>,
     hurt: bool,
+    /// Handheld: the SMALL_PAIN gesture for the latest hit's direction.
+    pain: &'static str,
+    /// Handheld: seconds since the last pain gesture began; the original
+    /// PAIN state sets "nextpaintime 2.5".
+    since_pain: f32,
 }
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct State {
@@ -124,6 +132,8 @@ impl Acting {
             dialogue: None,
             health: None,
             hurt: false,
+            pain: "pain_front",
+            since_pain: f32::INFINITY,
         })
     }
     pub fn restore(&mut self, state: &State) -> Result<()> {
@@ -153,6 +163,22 @@ impl Acting {
         self.hurt = false;
         self.dialogue = None;
         self.cues.clear();
+    }
+    /// Handheld: SMALL_PAIN picks its gesture by PAIN_DIRECTION, relative
+    /// to where Alice faces: Front and Rear "pain_front", Left
+    /// "pain_right", Right "pain_left".
+    pub fn hit_from(&mut self, direction: Vec3, facing: f32) {
+        let angle = (direction.y.atan2(direction.x) - facing + std::f32::consts::PI)
+            .rem_euclid(std::f32::consts::TAU)
+            - std::f32::consts::PI;
+        let quarter = std::f32::consts::FRAC_PI_4;
+        self.pain = if angle > quarter && angle < 3. * quarter {
+            "pain_right"
+        } else if angle < -quarter && angle > -3. * quarter {
+            "pain_left"
+        } else {
+            "pain_front"
+        };
     }
     pub fn health(&mut self, health: f32) {
         if self.health.is_some_and(|old| health > 0. && health < old) {
@@ -196,18 +222,23 @@ impl Acting {
             self.hurt = false;
             return;
         }
+        self.since_pain += dt;
         if self.hurt {
             self.hurt = false;
             self.state.idle = 0.;
             // Continuous hazards must allow the reaction to finish, rather than
             // restarting frame zero (and its voice command) every damage tick.
-            if self
-                .state
-                .current
-                .as_ref()
-                .is_none_or(|p| p.clip != "pain_front")
+            let pain = std::mem::replace(&mut self.pain, "pain_front");
+            if self.since_pain >= 2.5
+                && self
+                    .state
+                    .current
+                    .as_ref()
+                    .is_none_or(|p| !p.clip.starts_with("pain_"))
+                && self.clips.contains_key(pain)
             {
-                self.start("pain_front".into());
+                self.since_pain = 0.;
+                self.start(pain.into());
             }
         } else if let Some(name) = self.dialogue.clone().filter(|_| idle) {
             self.state.idle = 0.;
@@ -225,7 +256,7 @@ impl Acting {
                 .state
                 .current
                 .as_ref()
-                .is_none_or(|p| p.clip != "pain_front")
+                .is_none_or(|p| !p.clip.starts_with("pain_"))
             {
                 self.state.current = None;
             }
@@ -395,6 +426,20 @@ pub fn check(assets: &mut Assets) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn small_pain_follows_the_hit_direction_like_the_original() {
+        let mut a = acting();
+        a.hit_from(Vec3::X, 0.);
+        assert_eq!(a.pain, "pain_front");
+        a.hit_from(-Vec3::X, 0.);
+        assert_eq!(a.pain, "pain_front");
+        a.hit_from(Vec3::Y, 0.);
+        assert_eq!(a.pain, "pain_right");
+        a.hit_from(-Vec3::Y, 0.);
+        assert_eq!(a.pain, "pain_left");
+        a.hit_from(Vec3::X, std::f32::consts::FRAC_PI_2);
+        assert_eq!(a.pain, "pain_left");
+    }
     fn acting() -> Acting {
         let clips = [
             "idle_base_01",
@@ -428,7 +473,7 @@ mod tests {
             )
         })
         .collect();
-        Acting { clips, commands: Commands::parse("animations { mallet_idle1 test.ska { server { 2 hideweapon 1 2 attachmodel toy.tik tag_hand } } }").unwrap(), props: BTreeMap::new(), sounds: Sounds::default(), cues: vec![], state: State::default(), dialogue: None, health: None, hurt: false }
+        Acting { clips, commands: Commands::parse("animations { mallet_idle1 test.ska { server { 2 hideweapon 1 2 attachmodel toy.tik tag_hand } } }").unwrap(), props: BTreeMap::new(), sounds: Sounds::default(), cues: vec![], state: State::default(), dialogue: None, health: None, hurt: false, pain: "pain_front", since_pain: f32::INFINITY }
     }
     #[test]
     fn fidgets_pause_restore_and_cancel_on_attack_movement_or_equipment_change() {

@@ -4,11 +4,23 @@ use anyhow::Result;
 use macroquad::prelude::*;
 use std::collections::BTreeSet;
 
+/// Handheld: LOOKING_GLASS_FORTRESS_SKY=remaster keeps Looking Glass's
+/// vortex in Fortress 1's outer void. Anything else (the default, "original")
+/// keeps the original black void (textures/common/black) and the black
+/// far-plane fog of the airship flight.
+pub fn fortress_remaster() -> bool {
+    static REMASTER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REMASTER.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_FORTRESS_SKY")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("remaster"))
+    })
+}
 /// Remaster presentation: carry the existing vortex into Fortress 1's outer void.
 /// Only large outer-shell faces in the playable exterior and airship staging
 /// rooms qualify. Windows, props and the interior sky room remain opaque.
 pub fn fortress_exterior(name: &str, model: usize, material: &str, min: Vec3, max: Vec3) -> bool {
     name == "fortress1"
+        && fortress_remaster()
         && model == 0
         && material == "textures/common/black"
         && min.y >= 1600.

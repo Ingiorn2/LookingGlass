@@ -50,6 +50,32 @@ impl State {
     pub fn active(&self) -> bool {
         self.beat.is_some()
     }
+    /// Handheld: the black far-plane fog of the airship flight, from
+    /// maps/cinematics/fortress1_cinematics.scr. Fortress1_Start sets
+    /// farplane 1200 (colour 0 0 0); Fortress1_Cinema2 starts
+    /// Fortress1_Cinematic_Fade_Fog half a second in (to 768 over 10 s);
+    /// Fortress1_Cinema3 fades it to 0 over 3 s, and distance 0 means no
+    /// fog. scripts/utils.scr fadefog interpolates linearly. Skipping runs
+    /// Fortress1_End2, whose setfarplane(0) removes it at once.
+    pub fn arrival_fog(&self) -> Option<Vec4> {
+        if self.beat != Some(Beat::Arrival) {
+            return None;
+        }
+        let t = self.time;
+        let thicken = CAVE + 0.5;
+        let distance = if t < thicken {
+            1200.
+        } else if t < thicken + 10. {
+            1200. + (768. - 1200.) * (t - thicken) / 10.
+        } else if t < EXTERIOR {
+            768.
+        } else if t < EXTERIOR + 3. {
+            768. * (1. - (t - EXTERIOR) / 3.)
+        } else {
+            return None;
+        };
+        Some(vec4(0., 0., 0., distance))
+    }
     pub fn scene_id(&self) -> Option<&'static str> {
         self.beat.map(|b| match b {
             Beat::Arrival => ARRIVAL,
@@ -246,9 +272,11 @@ impl Data {
             let wav = hound::WavReader::new(std::io::Cursor::new(
                 assets.read(&format!("sound/character/{path}"))?,
             ))?;
+            // Handheld: Fortress1_Cinematic_Airship_Talk waits
+            // waitForDialog( $riding_gnome, 0 ), then waitForDialog(
+            // $fakeplayer, 2 ) and wait( 6 ).
             line_starts[i + 1] = line_starts[i]
                 + wav.duration() as f32 / wav.spec().sample_rate as f32
-                + 0.35
                 + if i == 1 { 8. } else { 0. };
         }
         let world = World::from_bsp(map)?;
@@ -882,5 +910,29 @@ impl Art {
             }
         }
         gl_use_default_material();
+    }
+}
+
+#[cfg(test)]
+mod handheld_tests {
+    use super::*;
+    #[test]
+    fn arrival_flight_fog_follows_the_original_script() {
+        let at = |time: f32| {
+            State {
+                beat: Some(Beat::Arrival),
+                time,
+                ..State::fresh(false)
+            }
+            .arrival_fog()
+            .map(|f| f.w)
+        };
+        assert_eq!(at(0.), Some(1200.));
+        assert_eq!(at(CAVE + 0.4), Some(1200.));
+        assert!((at(CAVE + 5.5).unwrap() - 984.).abs() < 0.01);
+        assert_eq!(at(30.), Some(768.));
+        assert!((at(EXTERIOR + 1.5).unwrap() - 384.).abs() < 0.01);
+        assert_eq!(at(EXTERIOR + 3.), None);
+        assert_eq!(State::fresh(true).arrival_fog(), None);
     }
 }

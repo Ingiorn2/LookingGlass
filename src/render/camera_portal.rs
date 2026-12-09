@@ -394,6 +394,8 @@ impl Scene {
             if !portal.visible(camera, origin, rotation) {
                 continue;
             }
+            let _portal_part = crate::frame_profile::part("portal_view");
+            crate::frame_profile::count("n_portal_views", 1);
             let aspect = camera.aspect.unwrap_or(screen_width() / screen_height());
             let width = screen_width().min(1024.) as u32;
             let height = (width as f32 / aspect).round().max(1.) as u32;
@@ -433,6 +435,21 @@ impl Scene {
             crate::lighting::select(Vec::new(), eye, &self.world);
             crate::render_fx::begin(eye, direction, time, &atmosphere, fullbright);
             crate::render_fx::set_projection(view.matrix);
+            // The main view samples this image only where the aperture is on
+            // screen: drawing just that rectangle (plus a filtering margin)
+            // gives the same picture for less work.
+            let region = sampled_region(
+                camera.matrix(),
+                portal.local.iter().map(|p| origin + rotation * *p),
+                width,
+                height,
+            );
+            let drawn = region.map_or(width * height, |(clip, _)| (clip.2 * clip.3) as u32);
+            crate::frame_profile::count("n_portal_kpixels", drawn as usize / 1000);
+            if let Some((clip, crop)) = region {
+                unsafe { get_internal_gl() }.quad_gl.scissor(Some(clip));
+                crate::render_fx::set_cull(Some(crop * view.matrix));
+            }
             self.bind_atlas();
             for m in &self.bound_materials {
                 atmosphere.apply(m, eye);
@@ -479,11 +496,61 @@ impl Scene {
             }
             crate::render_fx::finish();
             gl_use_default_material();
+            unsafe { get_internal_gl() }.quad_gl.scissor(None);
+            crate::render_fx::set_cull(None);
             set_camera(camera);
             portal.ready = true;
         }
         self.camera_portals = portals;
     }
+}
+
+/// The part of a portal's image that the main view can sample, as a
+/// scissor rectangle in image pixels (x and y from the top, width, height),
+/// and a matrix that narrows the portal view's clip space to that rectangle
+/// for culling. The aperture's surface reads the image at its own screen
+/// position, so only pixels under its on-screen bounds are ever read; two
+/// spare pixels cover linear filtering. None when a corner is behind the
+/// eye: then the whole image is drawn.
+fn sampled_region(
+    main: Mat4,
+    corners: impl Iterator<Item = Vec3>,
+    width: u32,
+    height: u32,
+) -> Option<((i32, i32, i32, i32), Mat4)> {
+    let (mut lo, mut hi) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+    for corner in corners {
+        let clip = main * corner.extend(1.);
+        if clip.w <= 0.01 {
+            return None;
+        }
+        let ndc = vec2(clip.x, clip.y) / clip.w;
+        lo = lo.min(ndc);
+        hi = hi.max(ndc);
+    }
+    if !(lo.is_finite() && hi.is_finite()) {
+        return None;
+    }
+    let (w, h) = (width as f32, height as f32);
+    let x0 = ((lo.x + 1.) * 0.5 * w - 2.).floor().clamp(0., w);
+    let x1 = ((hi.x + 1.) * 0.5 * w + 2.).ceil().clamp(0., w);
+    let y0 = ((lo.y + 1.) * 0.5 * h - 2.).floor().clamp(0., h);
+    let y1 = ((hi.y + 1.) * 0.5 * h + 2.).ceil().clamp(0., h);
+    if x1 - x0 < 1. || y1 - y0 < 1. {
+        return None;
+    }
+    let (a, b) = (x0 / w * 2. - 1., x1 / w * 2. - 1.);
+    let (c, d) = (y0 / h * 2. - 1., y1 / h * 2. - 1.);
+    let crop = Mat4::from_cols(
+        vec4(2. / (b - a), 0., 0., 0.),
+        vec4(0., 2. / (d - c), 0., 0.),
+        vec4(0., 0., 1., 0.),
+        vec4(-(a + b) / (b - a), -(c + d) / (d - c), 0., 1.),
+    );
+    Some((
+        (x0 as i32, (h - y1) as i32, (x1 - x0) as i32, (y1 - y0) as i32),
+        crop,
+    ))
 }
 
 const VERTEX: &str = r#"#version 100
@@ -683,6 +750,44 @@ pub async fn check(assets: &mut Assets) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn portal_scissor_covers_the_aperture_and_crop_maps_it_to_the_full_view() {
+        let main = Mat4::perspective_rh_gl(75_f32.to_radians(), 4. / 3., 2., 30000.)
+            * Mat4::look_at_rh(Vec3::ZERO, Vec3::X, Vec3::Z);
+        // A window ahead and to the left, not centred.
+        let corners = [
+            vec3(400., 60., -20.),
+            vec3(400., 140., -20.),
+            vec3(400., 140., 50.),
+            vec3(400., 60., 50.),
+        ];
+        let ((x, y, w, h), crop) =
+            sampled_region(main, corners.iter().copied(), 640, 480).unwrap();
+        assert!(w > 0 && h > 0 && w < 640 && h < 480);
+        for c in corners {
+            let p = main * c.extend(1.);
+            let (px, py) = ((p.x / p.w + 1.) * 320., (p.y / p.w + 1.) * 240.);
+            // Inside the rectangle (y from the top) with the filtering margin.
+            assert!(px - 1. >= x as f32 && px + 1. <= (x + w) as f32);
+            let top = 480. - py;
+            assert!(top - 1. >= y as f32 && top + 1. <= (y + h) as f32);
+            // The crop keeps the corner inside the narrowed clip space.
+            let q = crop * p;
+            assert!(q.x.abs() <= q.w && q.y.abs() <= q.w);
+        }
+        // The rectangle's own corners land exactly on the narrowed edges.
+        let edge = |px: f32, py: f32| {
+            let ndc = vec4(px / 320. - 1., py / 240. - 1., 0., 1.);
+            crop * ndc
+        };
+        let low = edge(x as f32, 480. - (y + h) as f32);
+        let high = edge((x + w) as f32, 480. - y as f32);
+        assert!((low.x + 1.).abs() < 1e-4 && (low.y + 1.).abs() < 1e-4);
+        assert!((high.x - 1.).abs() < 1e-4 && (high.y - 1.).abs() < 1e-4);
+        // A corner behind the eye leaves the whole image to be drawn.
+        let behind = [vec3(-10., 0., 0.), vec3(400., 0., 0.)];
+        assert!(sampled_region(main, behind.into_iter(), 640, 480).is_none());
+    }
     #[test]
     fn mirror_flip_preserves_clipping_at_oblique_angles() {
         let flip = Mat4::from_scale(vec3(-1., 1., 1.));
