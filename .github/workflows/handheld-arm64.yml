@@ -1,0 +1,88 @@
+# Builds Looking Glass for ARM Linux handhelds (muOS, Knulli, ROCKNIX...) and
+# packs it as a PortMaster port. Runs on GitHub's free ARM machines, which only
+# work in public repositories. Start it from the Actions tab ("Run workflow").
+name: Handheld build (ARM64 Linux)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    # Ubuntu 22.04 is the build environment PortMaster itself documents; an older
+    # base keeps the binary compatible with handheld firmwares (glibc 2.35).
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config perl make \
+            libasound2-dev zip binutils
+
+      - uses: actions/checkout@v4
+
+      - name: Apply handheld changes
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git apply handheld/handheld.patch
+          git diff --stat
+
+      - name: Use patched miniquad and macroquad
+        # miniquad: buffer updates without driver copies, GPU traffic counters.
+        # macroquad: 64 instead of 32 shader pipeline slots.
+        run: |
+          mkdir -p vendor
+          curl -sSfL https://static.crates.io/crates/miniquad/miniquad-0.4.8.crate | tar xz -C vendor
+          mv vendor/miniquad-0.4.8 vendor/miniquad
+          git apply --directory=vendor/miniquad handheld/miniquad.patch
+          curl -sSfL https://static.crates.io/crates/macroquad/macroquad-0.4.14.crate | tar xz -C vendor
+          mv vendor/macroquad-0.4.14 vendor/macroquad
+          git apply --directory=vendor/macroquad handheld/macroquad.patch
+          printf '\n[patch.crates-io]\nminiquad = { path = "vendor/miniquad" }\nmacroquad = { path = "vendor/macroquad" }\n' >> Cargo.toml
+          grep -n "realloc_on_update" vendor/miniquad/src/graphics/gl.rs
+          grep -n "fn uniform_cache" vendor/miniquad/src/graphics/gl.rs
+          grep -n "time_flush" vendor/macroquad/src/quad_gl.rs
+          grep -n "MAX_PIPELINES: usize = 256" vendor/macroquad/src/quad_gl.rs
+          grep -n "shader_cache: Vec::new()" vendor/macroquad/src/quad_gl.rs
+
+      - name: Install Rust
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build
+        # No --locked: the patch adds the vendored OpenSSL crate to Cargo.lock.
+        run: cargo build --release
+
+      - name: Show what the binary needs from the system
+        run: |
+          file target/release/looking-glass || true
+          echo "Newest glibc symbol required:"
+          objdump -T target/release/looking-glass | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+          echo "Shared libraries:"
+          objdump -p target/release/looking-glass | grep NEEDED
+
+      - name: Pack PortMaster port
+        run: |
+          mkdir -p out/ports/lookingglass out/roms/Ports
+          cp target/release/looking-glass out/ports/lookingglass/
+          strip out/ports/lookingglass/looking-glass
+          cp handheld/port/lookingglass/* out/ports/lookingglass/
+          cp handheld/port/*.sh out/roms/Ports/
+          chmod +x out/ports/lookingglass/looking-glass out/roms/Ports/*.sh
+          mkdir -p out/ports/lookingglass/gamedata/base
+          echo "Copy the .pk3 files from your Looking Glass game-data/base folder here." \
+            > out/ports/lookingglass/gamedata/base/PUT_PK3_FILES_HERE.txt
+          cp LICENSE-MIT THIRD_PARTY_NOTICES.txt out/ports/lookingglass/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lookingglass-portmaster-aarch64
+          path: out/

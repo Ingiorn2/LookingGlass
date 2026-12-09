@@ -1,0 +1,54 @@
+[config]
+deadzone_triggers = 3000
+mouse_scale = 6114
+mouse_delay = 16
+mouse_slow_scale = 30
+
+deadzone_mode = axial
+deadzone = 1000
+# Right stick top speed: deadzone_scale counts every mouse_delay ms. The
+# launcher's LOOK_CURVE expects 7 counts per 16 ms; change both together.
+deadzone_scale = 7
+deadzone_delay = 16
+
+[controls]
+overlay = clear
+mouse_wheel_amount = 1
+
+# Mirrors the game's own Xbox layout where it can.
+start = esc
+select = hold_state hotkey
+
+# A jump, B confirm/skip scene, X interact, Y dive (swimming)
+a = space
+b = enter
+x = e
+y = ctrl
+
+# Triggers attack, shoulders switch toys
+r2 = mouse_left
+l2 = mouse_right
+l1 = mouse_wheel_up
+r1 = mouse_wheel_down
+
+# Stick clicks: run/walk and change view
+l3 = shift
+r3 = v
+
+left_analog_up = w
+left_analog_down = s
+left_analog_left = a
+left_analog_right = d
+right_analog = mouse_movement
+
+# D-pad drives the menus
+dpad = arrow_keys
+
+# Hold Select for the less frequent actions
+[controls:hotkey]
+up = c
+down = h
+left = r
+right = p
+x = i
+y = tab

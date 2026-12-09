@@ -1,0 +1,255 @@
+diff --git a/src/graphics/gl.rs b/src/graphics/gl.rs
+index 44fcfa3..78cad6b 100644
+--- a/src/graphics/gl.rs
++++ b/src/graphics/gl.rs
+@@ -30,6 +30,17 @@ struct Buffer {
+     // used only as a type argument for glDrawElements and can be
+     // 1, 2 or 4
+     index_type: Option<u32>,
++    gl_usage: GLenum,
++}
++
++/// Whether `buffer_update` replaces the buffer storage instead of patching it.
++/// Drivers such as Mali copy a whole buffer that the GPU is still reading when
++/// it is patched in place ("ghosting"); fresh storage avoids that copy and only
++/// the bytes actually used are allocated. Set MINIQUAD_BUFFER_REALLOC=0 to use
++/// the original glBufferSubData path.
++fn realloc_on_update() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("MINIQUAD_BUFFER_REALLOC").map_or(true, |v| v.trim() != "0"))
+ }
+ 
+ #[derive(Debug)]
+@@ -37,6 +48,14 @@ struct ShaderUniform {
+     gl_loc: UniformLocation,
+     uniform_type: UniformType,
+     array_count: i32,
++    /// The words last uploaded to this location of the program. A GL program
++    /// keeps its uniform values, so an upload of the same words changes
++    /// nothing and is skipped (MINIQUAD_UNIFORM_CACHE=0 turns this off).
++    last: Vec<u32>,
++}
++fn uniform_cache() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("MINIQUAD_UNIFORM_CACHE").map_or(true, |v| v.trim() != "0"))
+ }
+ 
+ struct ShaderInternal {
+@@ -630,6 +649,7 @@ fn load_shader_internal(
+                 gl_loc: get_uniform_location(program, &uniform.name),
+                 uniform_type: uniform.uniform_type,
+                 array_count: uniform.array_count as _,
++                last: Vec::new(),
+             };
+             *offset += uniform.uniform_type.size() * uniform.array_count;
+             Some(res)
+@@ -1040,6 +1060,8 @@ impl RenderingBackend for GlContext {
+         height: i32,
+         source: &[u8],
+     ) {
++        crate::frame_stats::add(&crate::frame_stats::TEXTURE_BYTES, source.len());
++        let _timer = crate::frame_stats::timer(&crate::frame_stats::UPLOAD_NANOS);
+         let t = self.textures.get(texture);
+         t.update_texture_part(self, x_offset, y_offset, width, height, source);
+     }
+@@ -1287,6 +1309,7 @@ impl RenderingBackend for GlContext {
+     }
+ 
+     fn apply_pipeline(&mut self, pipeline: &Pipeline) {
++        let _timer = crate::frame_stats::timer(&crate::frame_stats::BIND_NANOS);
+         self.cache.cur_pipeline = Some(*pipeline);
+ 
+         {
+@@ -1372,6 +1395,7 @@ impl RenderingBackend for GlContext {
+             buffer_type: type_,
+             size,
+             index_type,
++            gl_usage,
+         };
+ 
+         BufferId(self.buffers.add(buffer))
+@@ -1393,12 +1417,20 @@ impl RenderingBackend for GlContext {
+         let size = data.size;
+ 
+         assert!(size <= buffer.size);
++        crate::frame_stats::add(&crate::frame_stats::BUFFER_BYTES, size);
++        let _timer = crate::frame_stats::timer(&crate::frame_stats::UPLOAD_NANOS);
+ 
+         let gl_target = gl_buffer_target(&buffer.buffer_type);
+         self.cache.store_buffer_binding(gl_target);
+         self.cache
+             .bind_buffer(gl_target, buffer.gl_buf, buffer.index_type);
+-        unsafe { glBufferSubData(gl_target, 0, size as _, data.ptr as _) };
++        unsafe {
++            if realloc_on_update() {
++                glBufferData(gl_target, size as _, data.ptr as _, buffer.gl_usage);
++            } else {
++                glBufferSubData(gl_target, 0, size as _, data.ptr as _);
++            }
++        }
+         self.cache.restore_buffer_binding(gl_target);
+     }
+ 
+@@ -1443,6 +1475,7 @@ impl RenderingBackend for GlContext {
+         index_buffer: BufferId,
+         textures: &[TextureId],
+     ) {
++        let _timer = crate::frame_stats::timer(&crate::frame_stats::BIND_NANOS);
+         let pip = &self.pipelines[self.cache.cur_pipeline.unwrap().0];
+         let shader = &self.shaders[pip.shader.0];
+ 
+@@ -1535,12 +1568,14 @@ impl RenderingBackend for GlContext {
+     }
+ 
+     fn apply_uniforms_from_bytes(&mut self, uniform_ptr: *const u8, size: usize) {
+-        let pip = &self.pipelines[self.cache.cur_pipeline.unwrap().0];
+-        let shader = &self.shaders[pip.shader.0];
++        let _timer = crate::frame_stats::timer(&crate::frame_stats::UNIFORM_NANOS);
++        let shader_ix = self.pipelines[self.cache.cur_pipeline.unwrap().0].shader.0;
++        let shader = &mut self.shaders[shader_ix];
++        let cache = uniform_cache();
+ 
+         let mut offset = 0;
+ 
+-        for uniform in shader.uniforms.iter() {
++        for uniform in shader.uniforms.iter_mut() {
+             use UniformType::*;
+ 
+             assert!(
+@@ -1551,8 +1586,17 @@ impl RenderingBackend for GlContext {
+             unsafe {
+                 let data = (uniform_ptr as *const f32).add(offset);
+                 let data_int = (uniform_ptr as *const i32).add(offset);
+-
+-                if let Some(gl_loc) = uniform.gl_loc {
++                let words = uniform.uniform_type.size() / 4 * uniform.array_count as usize;
++                let current = std::slice::from_raw_parts(uniform_ptr.cast::<u32>().add(offset), words);
++
++                if uniform.gl_loc.is_some() && cache && uniform.last.as_slice() == current {
++                    crate::frame_stats::add(&crate::frame_stats::UNIFORM_SKIPS, 1);
++                } else if let Some(gl_loc) = uniform.gl_loc {
++                    crate::frame_stats::add(&crate::frame_stats::UNIFORM_CALLS, 1);
++                    if cache {
++                        uniform.last.clear();
++                        uniform.last.extend_from_slice(current);
++                    }
+                     match uniform.uniform_type {
+                         Float1 => {
+                             glUniform1fv(gl_loc, uniform.array_count, data);
+@@ -1726,6 +1770,12 @@ impl RenderingBackend for GlContext {
+         let pip = &self.pipelines[self.cache.cur_pipeline.unwrap().0];
+         let primitive_type = pip.params.primitive_type.into();
+         let index_type = self.cache.index_type.expect("Unset index buffer type");
++        crate::frame_stats::add(&crate::frame_stats::DRAW_CALLS, 1);
++        crate::frame_stats::add(
++            &crate::frame_stats::INDICES,
++            num_elements.max(0) as usize * num_instances.max(0) as usize,
++        );
++        let _timer = crate::frame_stats::timer(&crate::frame_stats::DRAW_NANOS);
+ 
+         unsafe {
+             glDrawElementsInstanced(
+diff --git a/src/lib.rs b/src/lib.rs
+index 7f396c8..a2a68f4 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -26,6 +26,99 @@ mod default_icon;
+ 
+ pub use native::gl;
+ 
++/// Per-frame GPU traffic counters (added for the handheld build's profiler).
++/// They only count; reading them is up to the application.
++pub mod frame_stats {
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    static TIMING: AtomicBool = AtomicBool::new(false);
++    pub(crate) static DRAW_CALLS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static INDICES: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static BUFFER_BYTES: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static TEXTURE_BYTES: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static UPLOAD_NANOS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static DRAW_NANOS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static UNIFORM_NANOS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static BIND_NANOS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static FLUSH_NANOS: AtomicUsize = AtomicUsize::new(0);
++    /// Runs `submit` and counts its time as batch submission, for batchers
++    /// built on miniquad (macroquad's flush) (needs `enable_timing`).
++    pub fn time_flush<R>(submit: impl FnOnce() -> R) -> R {
++        let _timer = timer(&FLUSH_NANOS);
++        submit()
++    }
++    pub(crate) static UNIFORM_CALLS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) static UNIFORM_SKIPS: AtomicUsize = AtomicUsize::new(0);
++    pub(crate) fn add(counter: &AtomicUsize, amount: usize) {
++        counter.fetch_add(amount, Ordering::Relaxed);
++    }
++    /// Also measure how long the driver calls behind uploads and draws take
++    /// on the CPU. Off by default, because reading the clock costs a little.
++    pub fn enable_timing(on: bool) {
++        TIMING.store(on, Ordering::Relaxed);
++    }
++    pub(crate) struct Timer {
++        start: Option<std::time::Instant>,
++        counter: &'static AtomicUsize,
++    }
++    pub(crate) fn timer(counter: &'static AtomicUsize) -> Timer {
++        let start = if TIMING.load(Ordering::Relaxed) {
++            Some(std::time::Instant::now())
++        } else {
++            None
++        };
++        Timer { start, counter }
++    }
++    impl Drop for Timer {
++        fn drop(&mut self) {
++            if let Some(start) = self.start {
++                add(self.counter, start.elapsed().as_nanos() as usize);
++            }
++        }
++    }
++    #[derive(Clone, Copy, Debug, Default)]
++    pub struct FrameStats {
++        /// glDraw* calls issued.
++        pub draw_calls: usize,
++        /// Indices drawn (three per triangle).
++        pub indices: usize,
++        /// Bytes sent to vertex and index buffers.
++        pub buffer_bytes: usize,
++        /// Bytes sent to textures.
++        pub texture_bytes: usize,
++        /// CPU time spent in buffer and texture uploads (needs `enable_timing`).
++        pub upload_nanos: usize,
++        /// CPU time spent in draw calls (needs `enable_timing`).
++        pub draw_nanos: usize,
++        /// CPU time spent setting shader uniforms (needs `enable_timing`).
++        pub uniform_nanos: usize,
++        /// CPU time spent binding pipelines, buffers and textures (needs
++        /// `enable_timing`).
++        pub bind_nanos: usize,
++        /// CPU time inside `time_flush`, all driver calls of the flush included.
++        pub flush_nanos: usize,
++        /// glUniform* calls issued.
++        pub uniform_calls: usize,
++        /// Uniform uploads skipped because the program already held the value.
++        pub uniform_skips: usize,
++    }
++    /// Returns the counts since the previous call and starts counting again.
++    pub fn take() -> FrameStats {
++        FrameStats {
++            draw_calls: DRAW_CALLS.swap(0, Ordering::Relaxed),
++            indices: INDICES.swap(0, Ordering::Relaxed),
++            buffer_bytes: BUFFER_BYTES.swap(0, Ordering::Relaxed),
++            texture_bytes: TEXTURE_BYTES.swap(0, Ordering::Relaxed),
++            upload_nanos: UPLOAD_NANOS.swap(0, Ordering::Relaxed),
++            draw_nanos: DRAW_NANOS.swap(0, Ordering::Relaxed),
++            uniform_nanos: UNIFORM_NANOS.swap(0, Ordering::Relaxed),
++            bind_nanos: BIND_NANOS.swap(0, Ordering::Relaxed),
++            flush_nanos: FLUSH_NANOS.swap(0, Ordering::Relaxed),
++            uniform_calls: UNIFORM_CALLS.swap(0, Ordering::Relaxed),
++            uniform_skips: UNIFORM_SKIPS.swap(0, Ordering::Relaxed),
++        }
++    }
++}
++
+ #[derive(Clone)]
+ pub(crate) struct ResourceManager<T> {
+     id: usize,
