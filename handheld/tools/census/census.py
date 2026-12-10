@@ -38,6 +38,8 @@ COMMON_KEYS = {'classname', 'origin', 'model', 'targetname', 'angle', 'angles', 
 # TIKI frame commands that animation_events.rs executes (client/server side).
 TIKI_HANDLED = {'sound', 'attachmodel', 'removeattachedmodel', 'hideweapon', 'surface',
                 'emitteron', 'emitteroff', 'spawngib'}
+# Script calls that decorations.rs reads from the map script for props (generic support).
+DECOR_HANDLED = {'anim', 'bind', 'notsolid', 'solid', 'stationary', 'rendereffects', 'noshadow'}
 # Script command families: used to say what an unreferenced object would do.
 FAMILY = [
     ('движение', r'^(move|rotate|pendulum|bind|unbind|followpath|time$|speed$|bounce|jumpto|attach|detach|lookat|turnto|setangle|origin$|angles?$)'),
@@ -332,6 +334,8 @@ def census(game, code, mp):
                 s2, f2 = code.status(base, mp)
                 if s2 == 'ok':
                     st, files = 'ok(prefix)', f2
+        if st != 'ok' and {c.lower() for c in cs} <= DECOR_HANDLED:
+            st = 'ok(decor)'  # decorations.rs reads these calls from the script itself
         fams = sorted({family(c) for c in cs})
         res['objects'][name] = {'status': st, 'commands': dict(cs), 'families': fams, 'files': files[:3]}
     # models: TIKI commands and state machines
@@ -356,7 +360,7 @@ def census(game, code, mp):
 
 # ---------------------------------------------------------------- report
 ST_RU = {'none': 'нет', 'other': 'только в коде других уровней', 'weak': 'только упоминание',
-         'ok': 'да', 'ok(model)': 'да', 'ok(prefix)': 'да'}
+         'ok': 'да', 'ok(model)': 'да', 'ok(prefix)': 'да', 'ok(decor)': 'да'}
 
 
 def bad(st):

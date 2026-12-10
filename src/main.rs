@@ -46,6 +46,7 @@ mod footing;
 mod fortress;
 mod fortress_route;
 mod frozen;
+mod fulcrum;
 mod gym;
 mod hud;
 mod input;

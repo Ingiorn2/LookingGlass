@@ -35,6 +35,9 @@ struct Saved {
     hurt_wait: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coop: Option<coop::State>,
+    /// `func_fulcrum` lean per object (degrees); empty until someone steps on one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tilts: Vec<Vec2>,
 }
 impl state::State for Saved {
     const VERSION: u8 = 1;
@@ -60,6 +63,10 @@ impl state::State for Saved {
         ensure!(
             self.arrived == self.scene.is_none(),
             "Inconsistent Tower introduction"
+        );
+        ensure!(
+            self.tilts.len() <= 64 && self.tilts.iter().all(|t| t.is_finite() && t.abs().max_element() <= 90.),
+            "Invalid Tower fulcrum"
         );
         if let Some(pair) = &self.coop { pair.validate()?; }
         if let Some(s) = &self.scene {
@@ -94,6 +101,7 @@ impl Tower {
             damage: 0.,
             hurt_wait: 0.,
             coop: None,
+            tilts: vec![],
         };
         let mut out = Self {
             objects,
@@ -109,6 +117,13 @@ impl Tower {
         for (g, root) in self.roots.iter().copied().enumerate() {
             let poses = motion::poses(&self.objects, root, self.saved.clocks[g]);
             for (i, pose) in poses {
+                self.objects[i].set(pose);
+            }
+        }
+        for (i, tilt) in self.saved.tilts.clone().into_iter().enumerate() {
+            if tilt != Vec2::ZERO && self.objects.get(i).is_some_and(|o| o.fulcrum.is_some()) {
+                let mut pose = self.objects[i].pose;
+                pose.rotation = crate::fulcrum::rotation(tilt);
                 self.objects[i].set(pose);
             }
         }

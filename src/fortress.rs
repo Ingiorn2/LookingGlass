@@ -29,6 +29,9 @@ pub struct State {
     pub splitting: bool,
     pub split: f32,
     pub shutters: bool,
+    /// Lean of each `func_fulcrum` by targetname (degrees, see `crate::fulcrum`).
+    #[serde(default)]
+    pub tilts: BTreeMap<String, Vec2>,
 }
 struct Object {
     name: String,
@@ -36,6 +39,7 @@ struct Object {
     base: Vec3,
     solid: bool,
     collider: Collider,
+    fulcrum: Option<crate::fulcrum::Params>,
 }
 pub struct Fortress {
     pub cinema: cinema::Data,
@@ -102,6 +106,9 @@ fn pose(name: &str, base: Vec3, s: &State) -> (Vec3, Quat) {
         }
         _ => (),
     }
+    if let Some(t) = s.tilts.get(name) {
+        r *= crate::fulcrum::rotation(*t);
+    }
     (p, r)
 }
 impl Fortress {
@@ -120,6 +127,7 @@ impl Fortress {
             splitting: false,
             split: 0.,
             shutters: false,
+            tilts: BTreeMap::new(),
         };
         let mut objects = Vec::new();
         for e in map.entities.iter().filter(|e| supported(e)) {
@@ -137,6 +145,10 @@ impl Fortress {
                         | "split_middle"
                         | "t176"
                 ),
+                fulcrum: (e["classname"] == "func_fulcrum").then(|| {
+                    let b: &crate::bsp::Model = &map.models[model];
+                    crate::fulcrum::Params::from_entity(e, b.min, b.max)
+                }),
                 name,
                 model,
                 base,
@@ -244,7 +256,8 @@ impl Fortress {
                 && s.age.is_finite()
                 && s.age >= 0.
                 && (0. ..=1.).contains(&s.split)
-                && (s.splitting || s.split == 0.),
+                && (s.splitting || s.split == 0.)
+                && s.tilts.values().all(|t| t.is_finite() && t.abs().max_element() <= 90.),
             "Invalid fortress save"
         );
         self.state = s.clone();
@@ -302,9 +315,11 @@ impl Fortress {
         &mut self, dt: f32, map: &Bsp, world: &mut World,
         players: &mut [&mut Player], fixed: &[Collider],
     ) -> Result<()> {
-        if self.state.splitting && self.state.split < 1. {
+        let splitting = self.state.splitting && self.state.split < 1.;
+        let tilting = self.objects.iter().any(|o| o.fulcrum.is_some());
+        if splitting || tilting {
             let old = self.state.clone();
-            let next = (old.split + dt.min(0.1) / 10.).min(1.);
+            let next = if splitting { (old.split + dt.min(0.1) / 10.).min(1.) } else { old.split };
             let riding: Vec<_> = players.iter().map(|player| self.objects
                 .iter()
                 .find(|o| {
@@ -323,6 +338,28 @@ impl Fortress {
                 })
                 .map(|o| (o.name.clone(), o.model, o.base))).collect();
             self.state.split = next;
+            // Native Fulcrum: lean towards the weight standing on it, settle back when free.
+            let mut tilts = old.tilts.clone();
+            for o in self.objects.iter().filter(|o| self.visible(&o.name)) {
+                let Some(params) = o.fulcrum else { continue };
+                let (p0, r0) = pose(&o.name, o.base, &old);
+                let loads: Vec<Vec3> = players.iter().zip(&riding)
+                    .filter(|(_, r)| r.as_ref().is_some_and(|r| r.0 == o.name))
+                    .map(|(player, _)| r0.inverse() * (player.feet - p0))
+                    .collect();
+                let was = old.tilts.get(&o.name).copied().unwrap_or_default();
+                let tilt = params.step(was, &loads, dt.min(0.1));
+                if tilt == Vec2::ZERO {
+                    tilts.remove(&o.name);
+                } else {
+                    tilts.insert(o.name.clone(), tilt);
+                }
+            }
+            self.state.tilts = tilts;
+            if self.state.split == old.split && self.state.tilts == old.tilts {
+                world.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+                return Ok(());
+            }
             self.rebuild(map)?;
             let proposed: Vec<_> = players.iter().zip(riding).map(|(player, riding)| {
                 let mut feet = player.feet;
@@ -347,6 +384,7 @@ impl Fortress {
                 }
             } else {
                 self.state.split = old.split;
+                self.state.tilts = old.tilts;
                 self.rebuild(map)?;
             }
         }

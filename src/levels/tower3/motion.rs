@@ -12,6 +12,7 @@ pub(super) struct Object {
     pub pose: Transform,
     pub shape: Option<Template>,
     pub collider: Option<Collider>,
+    pub fulcrum: Option<crate::fulcrum::Params>,
 }
 pub(super) fn owned(e: &super::super::Entity) -> bool {
     matches!(
@@ -37,7 +38,15 @@ pub(super) fn load(map: &Bsp) -> Result<Vec<Object>> {
         } else {
             e.get("dmg").and_then(|n| n.parse().ok()).unwrap_or(0.)
         };
+        let fulcrum = match (e.get("classname").map(String::as_str), model) {
+            (Some("func_fulcrum"), Some(m)) => {
+                let b: &crate::bsp::Model = &map.models[m];
+                Some(crate::fulcrum::Params::from_entity(e, b.min, b.max))
+            }
+            _ => None,
+        };
         objects.push(Object {
+            fulcrum,
             id,
             name,
             model,
@@ -229,6 +238,45 @@ impl Tower {
         self.saved.hurt_wait = waits[0];
         self.saved.damage = self.saved.damage.max(damage);
         Ok(())
+    }
+    /// Native `func_fulcrum`: lean towards the riders, carry them, settle back when free.
+    fn tilt_fulcrums(&mut self, dt: f32, w: &mut World, players: &mut [&mut Player], fixed: &[Collider]) {
+        if self.saved.tilts.len() != self.objects.len() {
+            self.saved.tilts = vec![Vec2::ZERO; self.objects.len()];
+        }
+        for i in 0..self.objects.len() {
+            let Some(params) = self.objects[i].fulcrum else { continue };
+            let from = self.objects[i].pose;
+            let riders: Vec<usize> = (0..players.len())
+                .filter(|&k| self.objects[i].collider.as_ref().is_some_and(|c| support(c, players[k])))
+                .collect();
+            let loads: Vec<Vec3> = riders.iter()
+                .map(|&k| from.rotation.conjugate() * (players[k].feet - from.translation))
+                .collect();
+            let old = self.saved.tilts[i];
+            let tilt = params.step(old, &loads, dt.min(0.1));
+            if tilt == old {
+                continue;
+            }
+            let to = Transform { translation: from.translation, rotation: crate::fulcrum::rotation(tilt) };
+            self.objects[i].set(to);
+            w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
+            let mut moved = vec![];
+            for (&k, local) in riders.iter().zip(&loads) {
+                let raw = to.translation + to.rotation * *local;
+                let feet = self.objects[i].collider.as_ref()
+                    .and_then(|c| c.rider_feet(raw)).map_or(raw, |v| v.0);
+                moved.push((k, feet));
+            }
+            if moved.iter().all(|(_, f)| w.body_clear(*f)) {
+                self.saved.tilts[i] = tilt;
+                for (k, f) in moved {
+                    players[k].feet = f;
+                }
+            } else {
+                self.objects[i].set(from);
+            }
+        }
     }
     pub(super) fn move_players(
         &mut self,
@@ -455,6 +503,7 @@ impl Tower {
                 self.saved.clocks[g] = after;
             }
         }
+        self.tilt_fulcrums(dt, w, players, fixed);
         w.set_dynamic(fixed.iter().cloned().chain(self.colliders()).collect());
         Ok(hits)
     }
