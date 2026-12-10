@@ -15,7 +15,9 @@ pub mod cinema_check;
 pub mod coop_check;
 
 pub fn supported(e: &BTreeMap<String, String>) -> bool {
-    e.get("classname").is_some_and(|c| c == "script_object")
+    // The glass panes at the ends of arch2/arch3 are func_smashablewall bound to
+    // their arch (Setup). Like the funhouse and hatter2 panes they stand unbroken.
+    e.get("classname").is_some_and(|c| c == "script_object" || c == "func_smashablewall")
         && e.get("model").is_some_and(|m| m.starts_with('*'))
 }
 fn rot(pitch: f32, yaw: f32, roll: f32) -> Quat {
@@ -392,6 +394,10 @@ impl Beyond {
             p.z += self.arch_height(index(n, "archpost").unwrap());
         } else if matches!(n, "arch1" | "arch2" | "arch3") {
             p.z += self.arch_height(index(n, "arch").unwrap());
+        } else if matches!(n, "arch2_wall1" | "arch2_wall2") {
+            p.z += self.arch_height(2);
+        } else if matches!(n, "arch3_wall1" | "arch3_wall2") {
+            p.z += self.arch_height(3);
         } else if n == "ragelift" {
             p.z -= 320.;
             // Starting the return cycle fixes its initial descent and phase.

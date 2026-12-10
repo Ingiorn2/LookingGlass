@@ -484,8 +484,13 @@ impl Data {
         if !s.active() || dt <= 0. {
             return;
         }
+        let before = s.time;
         s.time = (s.time + dt.min(0.1)).min(300.);
         player.velocity = Vec3::ZERO;
+        // Fortress1_Cinematic_Drawbridge_Lower: trigger("$bridge_quake1") with the slam.
+        if s.beat == Some(Beat::Arrival) && before < BRIDGE + 4.9 && s.time >= BRIDGE + 4.9 {
+            crate::quake::start(crate::quake::Quake { magnitude: 0.3, duration: 0.8, flags: 0 });
+        }
         if s.beat == Some(Beat::Arrival) && s.time >= LAND {
             player.feet = self.landing;
             player.script_facing = std::f32::consts::PI;

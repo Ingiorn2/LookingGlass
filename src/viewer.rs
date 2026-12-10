@@ -2974,10 +2974,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
         }
         profile_phases.mark("p07_camera_audio");
         clear_background(scene.atmosphere.background());
+        crate::quake::advance(world_dt);
+        let (target, up) = crate::quake::apply(camera, target, pand_camera.map_or(Vec3::Z, |c| c.up));
         let world_camera = Camera3D {
             position: camera,
             target,
-            up: pand_camera.map_or(Vec3::Z, |c| c.up),
+            up,
             fovy: interactions
                 .beyond
                 .as_ref()

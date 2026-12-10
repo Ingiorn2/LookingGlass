@@ -1152,6 +1152,7 @@ impl Audio {
         if self.capture.is_some() { self.monitor.samples.lock().unwrap().clear(); }
     }
     fn queue(&mut self, path: &str, origin: Option<Vec3>, volume: f32) {
+        crate::quake::sound(path);
         let volume = volume
             * match path {
                 "sound/weapon/jackbomb/jackbomb_music.wav" => 0.1,
