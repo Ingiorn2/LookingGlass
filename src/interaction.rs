@@ -444,6 +444,7 @@ impl Interactions {
         entry: Option<&str>,
     ) -> Result<()> {
         self.map_name = name.into();
+        crate::quake::load(assets, map, name)?;
         self.presentation = crate::sky_sequence::Controller::load(assets, map, name)?;
         self.duchess = if name == "potears3" {
             Some(crate::duchess::Duchess::load(assets, map)?)
@@ -1593,6 +1594,7 @@ impl Interactions {
                     return events;
                 }
                 t.fired = true;
+                crate::quake::thread(&thread);
                 if self.presentation.event(&thread) {
                     self.touched += 1;
                     return events;

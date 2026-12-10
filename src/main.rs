@@ -79,6 +79,7 @@ mod pool;
 mod pool_check;
 mod power_pose;
 mod powerups;
+mod quake;
 mod pickup_effects;
 mod preferences;
 mod progression_check;
