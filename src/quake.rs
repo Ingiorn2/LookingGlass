@@ -6,7 +6,9 @@
 //! The `snd_earthquake` alias it starts is not defined in the game data, so it is silent.
 //!
 //! Looking Glass does not run scripts, so a quake starts when a trigger thread fires whose
-//! script body calls `trigger("$quake")` at its top level after only plain `wait(n)` calls.
+//! script body calls `trigger("$quake")` at its top level after only plain `wait(n)` calls,
+//! or when the game plays a sound that the map script plays only in the same step (no wait
+//! between) as a quake: the hand-written cinematics already reproduce those sounds.
 use crate::{assets::Assets, bsp::Bsp};
 use anyhow::Result;
 use macroquad::prelude::*;
@@ -24,6 +26,8 @@ struct State {
     time: f32,
     /// thread name -> (delay, quake)
     schedule: BTreeMap<String, Vec<(f32, Quake)>>,
+    /// sound path -> quake, for sounds the script only plays together with a quake
+    sounds: BTreeMap<String, Quake>,
     pending: Vec<(f32, Quake)>,
     active: Vec<(f32, Quake)>,
     jitter: Vec3,
@@ -196,8 +200,11 @@ pub fn load(assets: &mut Assets, map: &Bsp, name: &str) -> Result<()> {
         });
     }
     let mut schedule: BTreeMap<String, Vec<(f32, Quake)>> = BTreeMap::new();
+    let mut sounds = BTreeMap::new();
     if !quakes.is_empty() {
-        for (thread, body) in functions(&read_scripts(assets, name)) {
+        let text = read_scripts(assets, name);
+        sounds = quake_sounds(&text, &quakes);
+        for (thread, body) in functions(&text) {
             for (delay, target) in triggers(&body) {
                 if let Some(q) = quakes.get(&target) {
                     schedule.entry(thread.clone()).or_default().push((delay, *q));
@@ -205,8 +212,75 @@ pub fn load(assets: &mut Assets, map: &Bsp, name: &str) -> Result<()> {
             }
         }
     }
-    STATE.with(|s| *s.borrow_mut() = State { schedule, ..Default::default() });
+    STATE.with(|s| *s.borrow_mut() = State { schedule, sounds, ..Default::default() });
     Ok(())
+}
+
+fn sound_paths(statement: &str) -> Vec<String> {
+    statement.split('"').skip(1).step_by(2)
+        .filter(|p| p.starts_with("sound/") && p.ends_with(".wav"))
+        .map(|p| p.to_ascii_lowercase())
+        .collect()
+}
+
+/// Sounds played in the same wait-free step as a quake, and nowhere else in the script.
+fn quake_sounds(text: &str, quakes: &BTreeMap<String, Quake>) -> BTreeMap<String, Quake> {
+    let mut total: BTreeMap<String, usize> = BTreeMap::new();
+    let mut paired: BTreeMap<String, (usize, Quake)> = BTreeMap::new();
+    for statement in text.split(';') {
+        for p in sound_paths(statement) {
+            *total.entry(p).or_default() += 1;
+        }
+    }
+    let mut step: Vec<String> = vec![];
+    let mut flush = |step: &mut Vec<String>| {
+        let quake = step.iter().find_map(|st| {
+            let s: String = st.split_whitespace().collect();
+            let n = s.split("trigger(\"$").nth(1)?.split('"').next()?;
+            quakes.get(n).copied()
+        });
+        if let Some(q) = quake {
+            for st in step.iter() {
+                for p in sound_paths(st) {
+                    paired.entry(p).or_insert((0, q)).0 += 1;
+                }
+            }
+        }
+        step.clear();
+    };
+    for statement in text.split(';') {
+        let s: String = statement.split_whitespace().collect();
+        let s = s.trim_start_matches(['{', '}']);
+        if s.starts_with("wait") || s.contains("void") || s.contains("}") {
+            flush(&mut step);
+        }
+        step.push(statement.to_owned());
+    }
+    flush(&mut step);
+    paired.into_iter()
+        .filter(|(p, (n, _))| total.get(p) == Some(n))
+        .map(|(p, (_, q))| (p, q))
+        .collect()
+}
+
+impl State {
+    /// Start a quake now unless the same one already started this instant from another hook.
+    fn begin(&mut self, q: Quake) {
+        let now = self.time;
+        if !self.active.iter().any(|(t, a)| *a == q && now - t < 0.1) {
+            self.active.push((now, q));
+        }
+    }
+}
+
+/// The game played a sound: start the quake the script pairs with it, if any.
+pub fn sound(path: &str) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        if let Some(q) = s.sounds.get(&path.to_ascii_lowercase()).copied() {
+            s.begin(q);
+        }
+    });
 }
 
 /// A script thread fired: queue the quakes its script triggers.
@@ -223,11 +297,7 @@ pub fn thread(name: &str) {
 
 /// Start a quake directly (for level code that plays the scripted moment itself).
 pub fn start(q: Quake) {
-    STATE.with(|s| {
-        let mut s = s.borrow_mut();
-        let now = s.time;
-        s.active.push((now, q));
-    });
+    STATE.with(|s| s.borrow_mut().begin(q));
 }
 
 pub fn advance(dt: f32) {
@@ -240,7 +310,9 @@ pub fn advance(dt: f32) {
         let now = s.time;
         let due: Vec<_> = s.pending.iter().filter(|(t, _)| *t <= now).copied().collect();
         s.pending.retain(|(t, _)| *t > now);
-        s.active.extend(due);
+        for (_, q) in due {
+            s.begin(q);
+        }
         s.active.retain(|(t0, q)| now - t0 < q.duration);
         let m = s.active.iter().filter_map(|(t0, q)| q.magnitude_at(now - t0)).fold(0., f32::max);
         if m <= 0. {
@@ -305,6 +377,17 @@ mod tests {
         assert!(triggers("waitfor($x); trigger(\"$q\");").is_empty());
         let f = functions("void A() { wait(1); trigger(\"$q\"); }\nvoid B();\nvoid C() { if (x) { y(); } }");
         assert_eq!(f.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["A", "C"]);
+    }
+    #[test]
+    fn pairs_sounds_only_used_with_a_quake() {
+        let mut quakes = BTreeMap::new();
+        let q = Quake { magnitude: 0.3, duration: 0.8, flags: 0 };
+        quakes.insert("bridge_quake1".to_owned(), q);
+        let text = "void A() { wait(1); trigger( \"$bridge_quake1\" ); $d.playsound( \"sound/slam.wav\", 8 ); \
+            $d.playsound(\"sound/other.wav\"); wait(2); $e.playsound(\"sound/later.wav\"); }\n\
+            void B() { $x.playsound(\"sound/other.wav\"); }";
+        let m = quake_sounds(text, &quakes);
+        assert_eq!(m.keys().collect::<Vec<_>>(), ["sound/slam.wav"]);
     }
     #[test]
     fn shake_is_bounded() {
