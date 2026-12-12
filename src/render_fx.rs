@@ -219,7 +219,8 @@ fn order_by_look() -> bool {
     })
 }
 /// Within each stretch of back-to-front order made only of single-layer
-/// surfaces (particles, sprites, see-through parts of models), draws the
+/// effects and models (particles, sprites, see-through parts of models; world
+/// surfaces such as water break the stretches), draws the
 /// triangles look by look: looks in the order of their farthest triangle,
 /// each look back to front. Multi-layer surfaces (water and the like) stay in
 /// place and keep the stretches apart. Overlapping see-through surfaces of
@@ -231,7 +232,9 @@ fn group_single_pass_runs(order: &mut [(f32, usize, usize)], groups: &[Group]) {
         .iter()
         .enumerate()
         .map(|(g, group)| match group.passes.as_slice() {
-            [p] => Some(
+            // World surfaces (water, glass) keep their place by distance, so
+            // that what is under the water stays under it.
+            [p] if p.model => Some(
                 looks
                     .iter()
                     .position(|&r| same_style(p, &groups[r].passes[0]))
