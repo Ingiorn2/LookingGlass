@@ -181,6 +181,8 @@ impl State {
 #[derive(Clone, Copy)]
 pub struct Timing {
     pub sever: Option<&'static [crate::dismember::Recipe; 3]>,
+    /// Ground speed of the `run` clip (units per second); 0 when unknown.
+    pub run: f32,
     pub alert: f32,
     pub attack: f32,
     pub hit: f32,
@@ -426,8 +428,42 @@ pub struct Guard {
     falling: f32,
     #[serde(default)]
     placed: bool,
+    /// Seconds the guard keeps pursuing where it last saw its enemy.
+    #[serde(default)]
+    memory: f32,
+    #[serde(default)]
+    last_seen: Vec3,
+    /// Has met Alice: the statemaps' ALERT exit narrows `fov` to 150.
+    #[serde(default)]
+    met: bool,
+    /// Seconds left of listening after a noise (ALERT: `fov 330`).
+    #[serde(default)]
+    listening: f32,
+    /// CHARGE (`GetCloseToEnemy "run"`) instead of APPROACH ("walk").
+    #[serde(default)]
+    running: bool,
 }
+/// The guards' tiki `visiondistance`.
+const GUARD_VISION: f32 = 1000.;
+/// Weapon noise radius: Weapon::Fire broadcasts an AI sound of 1500 units
+/// (fgamex86.dll 0x100faf9c), at most once a second.
+pub const NOISE_RADIUS: f32 = 1500.;
+/// How far a guard may pursue from where it was placed: the straight-line
+/// steering has no paths, so it stays a bound, but a generous one.
+const GUARD_LEASH: f32 = 1600.;
 impl Guard {
+    /// Alice's weapon made a noise at `at` (the original's NOISE_HEARD): an
+    /// idle guard turns to it and looks around with a 330° view.
+    pub fn hear(&mut self, at: Vec3) {
+        if self.health <= 0. || self.feet.distance(at) > NOISE_RADIUS {
+            return;
+        }
+        if matches!(self.state, State::Idle) && self.memory <= 0. {
+            let d = at - self.feet;
+            self.yaw = d.y.atan2(d.x);
+            self.listening = 2.;
+        }
+    }
     pub fn body_scale(&self, death_duration: f32) -> f32 {
         let fade = if self.frozen {
             (2.5 - self.time).clamp(0., 1.)
@@ -474,6 +510,9 @@ impl Guard {
                 && self.recoil.valid()
                 && (!self.frozen || self.health == 0.)
                 && self.home.is_finite()
+                && (0.0..=6.).contains(&self.memory)
+                && (0.0..=2.).contains(&self.listening)
+                && self.last_seen.is_finite()
                 && ((self.state == State::Dead) == (self.health == 0.)),
             "Invalid saved guard"
         );
@@ -512,6 +551,11 @@ impl Guard {
             accumulator: 0.,
             falling: 0.,
             placed: false,
+            memory: 0.,
+            last_seen: feet,
+            met: false,
+            listening: 0.,
+            running: false,
         }
     }
     pub fn target(&self, id: usize) -> Target {
@@ -534,6 +578,8 @@ impl Guard {
             self.cut_variant.clip()
         } else if self.ranged && self.state == State::Attack {
             "stand_attack"
+        } else if self.state == State::Chase && self.running {
+            "run"
         } else {
             self.state.clip()
         }
@@ -689,18 +735,31 @@ impl Guard {
             return;
         }
         let center = self.target(0).center;
-        let home = self.home;
-        let ranged = self.ranged;
+        self.memory = (self.memory - dt).max(0.);
+        self.listening = (self.listening - dt).max(0.);
+        // The tiki `fov 240`; ALERT widens it to 330 while listening and
+        // leaves it at 150 afterwards. A pursuing guard tracks by sight alone.
+        let cone = if self.memory > 0. {
+            -1.01
+        } else if self.listening > 0. {
+            -0.966
+        } else if self.met {
+            0.259
+        } else {
+            -0.5
+        };
+        let forward = vec2(self.yaw.cos(), self.yaw.sin());
+        let in_view = move |eye: Vec3| {
+            eye.distance_squared(center) < GUARD_VISION * GUARD_VISION
+                && forward.dot((eye - center).truncate().normalize_or_zero()) > cone
+        };
         let (eye, notarget, victim) = self.opponents.aim_with(
             world,
             self.target(0).center,
             eye,
             self.notarget,
             self.state == State::Attack,
-            |eye| {
-                eye.distance_squared(center) < if ranged { 900. * 900. } else { 420. * 420. }
-                    && eye.distance_squared(home) < if ranged { 1000. * 1000. } else { 700. * 700. }
-            },
+            in_view,
         );
         let delta = eye - self.target(0).center;
         let reach = if victim == crate::dice::SUMMON {
@@ -711,34 +770,32 @@ impl Guard {
             Vec3::ZERO
         };
         let distance = delta.truncate().length();
-        let aware = !notarget
-            && delta.length_squared()
-                < if self.ranged {
-                    900. * 900.
-                } else {
-                    420. * 420.
-                }
-            && eye.distance_squared(self.home)
-                < if self.ranged {
-                    1000. * 1000.
-                } else {
-                    700. * 700.
-                };
+        let candidate = !notarget && in_view(eye);
         // Distant actors should not trace across the entire level at 120 Hz.
-        let visible = aware && {
+        let visible = candidate && {
             let sight = world.sweep(self.target(0).center, eye, Vec3::splat(0.5));
             !sight.start_solid && sight.fraction >= 1.
         };
-        let aware = aware && visible;
+        if visible {
+            self.memory = 6.;
+            self.last_seen = eye;
+            self.listening = 0.;
+        }
+        if notarget {
+            self.memory = 0.;
+        }
+        let aware = visible || self.memory > 0.;
         if !matches!(self.state, State::Attack | State::Pain) && aware {
-            let angle = delta.y.atan2(delta.x);
+            let toward = if visible { delta } else { self.last_seen - self.target(0).center };
+            let angle = toward.y.atan2(toward.x);
             let difference = (angle - self.yaw + std::f32::consts::PI)
                 .rem_euclid(std::f32::consts::TAU)
                 - std::f32::consts::PI;
             self.yaw += difference.clamp(-dt * 4., dt * 4.);
         }
         match self.state {
-            State::Idle if aware => {
+            State::Idle if visible => {
+                self.met = true;
                 self.set_state(State::Alert);
                 out.sounds.push(if self.ranged {
                     "sound/character/cardguard/diamond/alert1.wav"
@@ -746,6 +803,7 @@ impl Guard {
                     "sound/character/cardguard/club/alert1.wav"
                 });
             }
+            State::Idle if self.memory > 0. => self.set_state(State::Chase),
             State::Alert if self.time >= timing.alert => self.set_state(State::Chase),
             State::Pain if self.time >= timing.pain => self.set_state(State::Chase),
             State::Attack => {
@@ -780,11 +838,14 @@ impl Guard {
             }
             State::Chase => {
                 if !aware {
+                    self.running = false;
                     self.set_state(State::Idle);
-                } else if (self.ranged && distance < 600.)
-                    || (distance < 60. * self.scale + reach.x
-                        && delta.z.abs() < 55. * self.scale + reach.z)
+                } else if visible
+                    && ((self.ranged && distance < 600.)
+                        || (distance < 60. * self.scale + reach.x
+                            && delta.z.abs() < 55. * self.scale + reach.z))
                 {
+                    self.running = false;
                     if self.cooldown <= 0. {
                         self.set_state(State::Attack);
                         out.sounds.push(if self.ranged {
@@ -793,9 +854,31 @@ impl Guard {
                             "sound/character/cardguard/club/attack1.wav"
                         });
                     }
-                } else if self.feet.distance(self.home) < 500. {
-                    let wish = delta.truncate().normalize_or_zero().extend(0.) * 95. * dt;
-                    self.feet = walk(world, self.feet, wish, self.scale);
+                } else {
+                    // APPROACH walks; CHARGE runs once the enemy is seen beyond
+                    // 150 (club) or 250 (diamond) and drops back to a walk
+                    // within 180 / 250.
+                    let goal = if visible { eye } else { self.last_seen };
+                    let gap = (goal - self.target(0).center).truncate();
+                    let (start, stop) = if self.ranged { (250., 250.) } else { (150., 180.) };
+                    if visible && distance > start {
+                        self.running = true;
+                    } else if gap.length() < stop {
+                        self.running = false;
+                    }
+                    let speed = if self.running && timing.run > 95. { timing.run } else { 95. };
+                    let step = gap.normalize_or_zero().extend(0.) * speed * dt;
+                    let next = walk(world, self.feet, step, self.scale);
+                    if next.truncate().distance(self.home.truncate()) < GUARD_LEASH
+                        || next.truncate().distance(self.home.truncate())
+                            < self.feet.truncate().distance(self.home.truncate())
+                    {
+                        self.feet = next;
+                    }
+                    if !visible && gap.length() < 24. {
+                        // Reached where Alice was last seen without finding her.
+                        self.memory = 0.;
+                    }
                 }
             }
             _ => (),
@@ -1025,6 +1108,7 @@ mod tests {
     fn timing() -> Timing {
         Timing {
             sever: None,
+            run: 0.,
             alert: 0.3,
             attack: 0.8,
             hit: 0.4,
@@ -1034,6 +1118,35 @@ mod tests {
     }
     fn floor() -> World {
         World::fixture(&[(vec3(-1000., -1000., -20.), vec3(1000., 1000., 0.))])
+    }
+    #[test]
+    fn club_sees_at_tiki_vision_distance_charges_and_hears_weapons_behind_it() {
+        let world = floor();
+        let mut timing = timing();
+        timing.run = 250.;
+        // Facing Alice 800 units away: beyond the old 420, inside visiondistance 1000.
+        let mut g = Guard::new(vec3(-800., 0., 0.), 0., 1.);
+        for _ in 0..120 {
+            g.advance(1. / 60., &world, vec3(0., 0., 60.), timing);
+        }
+        assert_eq!(g.state, State::Chase);
+        assert!(g.running && g.clip() == "run");
+        assert!(g.feet.x > -800. + 40.);
+        // Facing away, Alice behind is outside fov 240 until her weapon is heard.
+        let mut g = Guard::new(vec3(-600., 0., 0.), std::f32::consts::PI, 1.);
+        for _ in 0..30 {
+            g.advance(1. / 60., &world, vec3(0., 0., 60.), timing);
+        }
+        assert_eq!(g.state, State::Idle);
+        g.hear(vec3(0., 0., 60.));
+        for _ in 0..30 {
+            g.advance(1. / 60., &world, vec3(0., 0., 60.), timing);
+        }
+        assert_ne!(g.state, State::Idle);
+        // Out of the 1500-unit noise radius nothing changes.
+        let mut far = Guard::new(vec3(-1600., 0., 0.), std::f32::consts::PI, 1.);
+        far.hear(vec3(0., 0., 60.));
+        assert_eq!(far.listening, 0.);
     }
     #[test]
     fn cards_recoil_uses_mass_persists_and_cannot_push_through_solid_walls() {

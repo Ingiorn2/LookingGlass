@@ -1887,12 +1887,20 @@ impl Interactions {
                     half: (t.bounds.1 - t.bounds.0) * 0.5,
                 })
             })
+            .chain(self.beyond.iter().flat_map(|b| b.glass_targets()))
             .collect()
     }
     pub fn switch_target(&self, thread: &str) -> Option<crate::combat::Target> {
-        self.shot_targets().into_iter().find(|target| matches!(&self.triggers[target.id-SHOT_BASE].kind, TriggerKind::Script(s) if s==thread))
+        self.shot_targets().into_iter().find(|target| target.id < crate::beyond::GLASS_BASE && matches!(&self.triggers[target.id-SHOT_BASE].kind, TriggerKind::Script(s) if s==thread))
     }
     pub fn shoot(&mut self, hit: crate::combat::Hit) -> Events {
+        if hit.id >= crate::beyond::GLASS_BASE {
+            return self
+                .beyond
+                .as_mut()
+                .and_then(|b| b.hit_glass(hit.id, hit.damage))
+                .unwrap_or_default();
+        }
         let Some(i) = hit.id.checked_sub(SHOT_BASE) else {
             return Events::default();
         };
