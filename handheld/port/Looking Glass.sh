@@ -96,7 +96,7 @@ PLAY_PROFILE=${PLAY_PROFILE:-1}
 # front, as before, instead of grouping same-looking ones; sweep =
 # PARTICLE_SWEEP=1; oldshapes = FAST_MOVERS=0; nomerge = transparent
 # triangles of one look are not gathered into one draw; ropewake = ropes never
-# sleep; dynamic = STATIC_WORLD=0; depth = TRANSPARENT_ORDER=depth). Several can be combined with
+# sleep; dynamic = STATIC_WORLD=0; depth = TRANSPARENT_ORDER=depth; noplanes = no splitting by water planes). Several can be combined with
 # commas, e.g. "no_lights,no_fog". The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
@@ -303,6 +303,7 @@ if [ "$BENCHMARK" = "1" ]; then
     ropesleep=1; case ",$variant," in *,ropewake,*) ropesleep=0 ;; esac
     staticw="$STATIC_WORLD"; case ",$variant," in *,dynamic,*) staticw=0 ;; esac
     torder="$TRANSPARENT_ORDER"; case ",$variant," in *,depth,*) torder=depth ;; esac
+    planes=1; case ",$variant," in *,noplanes,*) planes=0 ;; esac
     start_gptokeyb
     echo "BENCHMARK $n $scene $variant start $(date +%T): $BENCH_FRAMES frames"
     # BENCH_DT: every frame advances the game by 0.05 s, so all runs show
@@ -312,7 +313,7 @@ if [ "$BENCHMARK" = "1" ]; then
       MINIQUAD_UNIFORM_CACHE="$uniform_cache" LOOKING_GLASS_PARTICLE_SWEEP="$sweep" \
       LOOKING_GLASS_CACHED_SHAPES="$shapes" LOOKING_GLASS_MERGE_TRANSPARENT="$merge" \
       LOOKING_GLASS_ROPE_SLEEP="$ropesleep" LOOKING_GLASS_STATIC_WORLD="$staticw" \
-      LOOKING_GLASS_TRANSPARENT_ORDER="$torder" \
+      LOOKING_GLASS_TRANSPARENT_ORDER="$torder" LOOKING_GLASS_TRANSPARENT_PLANES="$planes" \
       "$GAMEDIR/looking-glass" "${game_args[@]}" "${args[@]}" --frames "$BENCH_FRAMES" 2>&1 \
       | sed "s/^BENCH /BENCH $n $scene $variant /" | tee -a "$GAMEDIR/profile/summary.txt"
     echo "BENCHMARK $n $scene $variant end $(date +%T)"
