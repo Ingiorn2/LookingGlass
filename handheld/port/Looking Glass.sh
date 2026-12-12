@@ -269,7 +269,7 @@ if [ "$BENCHMARK" = "1" ]; then
     map=${scene%%[@:]*}
     case "$scene" in
       *:*) entry=${scene#*:} ;;
-      *@*) at=${scene#*@}; IFS=, read -r ax ay az yaw <<< "$at"; at="$ax $ay $az" ;;
+      *@*) at=${scene#*@}; IFS=, read -r ax ay az yaw <<< "$at"; at="$ax,$ay,$az" ;;
     esac
     args=(--map "$map")
     [ -n "$entry" ] && args+=(--entry "$entry")

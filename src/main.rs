@@ -342,10 +342,12 @@ fn run() -> Result<()> {
             }
             "--start-at" => {
                 o.start_at = Some(
+                    // "x y z" or "x,y,z" (launch wrappers may split on spaces).
                     interaction::vector(
                         &args
                             .next()
-                            .context("--start-at requires quoted feet coordinates x y z")?,
+                            .context("--start-at requires quoted feet coordinates x y z")?
+                            .replace(',', " "),
                     )
                     .context("Invalid starting coordinates")?,
                 );
