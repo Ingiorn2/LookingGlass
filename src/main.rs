@@ -153,6 +153,8 @@ pub struct Options {
     pub combat_preview: bool,
     pub larva_preview: bool,
     pub start_at: Option<macroquad::prelude::Vec3>,
+    /// With --start-at: the direction Alice faces, degrees (map "angle").
+    pub start_yaw: Option<f32>,
     pub story_preview: Option<String>,
     pub shelf_preview: bool,
 }
@@ -201,6 +203,7 @@ fn run() -> Result<()> {
         combat_preview: false,
         larva_preview: false,
         start_at: None,
+        start_yaw: None,
         story_preview: None,
         shelf_preview: false,
     };
@@ -345,6 +348,14 @@ fn run() -> Result<()> {
                             .context("--start-at requires quoted feet coordinates x y z")?,
                     )
                     .context("Invalid starting coordinates")?,
+                );
+            }
+            "--start-yaw" => {
+                o.start_yaw = Some(
+                    args.next()
+                        .and_then(|v| v.trim().parse::<f32>().ok())
+                        .filter(|v| v.is_finite())
+                        .context("--start-yaw requires an angle in degrees")?,
                 );
             }
             "--capture" => {

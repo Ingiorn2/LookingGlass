@@ -727,6 +727,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     let (mut pos, mut yaw) = interaction::spawn(&scene.map, entry_spawn.as_deref());
     if let Some(feet) = options.start_at {
         pos = feet + Vec3::Z * EYE_HEIGHT;
+        if let Some(degrees) = options.start_yaw {
+            yaw = degrees.to_radians();
+        }
     }
     if options.larva_preview && maps[current] == "centipede1" {
         (pos, yaw) = npcs.larva_preview_start(&scene.world)?;
@@ -3092,8 +3095,11 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                     b.draw_waves();
                 }
             }
+            profile_phases.mark("p09d1_transparent_world");
             level_art.effects(&interactions, camera, &scene.atmosphere);
+            profile_phases.mark("p09d2_level_effects");
             alice.draw_effects(camera, fullbright, show_alice);
+            profile_phases.mark("p09d3_alice_effects");
             let can_aim = !interactions.level_blocks_weapons() && !flying
                 && !pand_cinematic
                 && scripted_camera.is_none()

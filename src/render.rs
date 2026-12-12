@@ -202,7 +202,7 @@ struct Part {
 struct DrawContext<'a> {
     enabled: bool,
     required_pvs: bool,
-    faces: Option<Vec<bool>>,
+    faces: Option<std::sync::Arc<Vec<bool>>>,
     cluster: Option<usize>,
     visibility: &'a crate::visibility::Visibility,
     stats: DrawStats,

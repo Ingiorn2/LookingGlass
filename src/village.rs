@@ -63,7 +63,7 @@ struct Object {
 /// Moving pieces are placed from their cached shape (as other level movers
 /// do). LOOKING_GLASS_CACHED_SHAPES=0 rebuilds them from the map every step,
 /// as before.
-fn cached_shapes() -> bool {
+pub(crate) fn cached_shapes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LOOKING_GLASS_CACHED_SHAPES").map_or(true, |v| v.trim() != "0")

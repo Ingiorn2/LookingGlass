@@ -202,6 +202,9 @@ fn perf_line(
         ("n_tq_level_art", "art"),
         ("n_tq_pickups", "pickups"),
         ("n_tq_effects", "fx"),
+        ("n_tq_level_fx", "levelfx"),
+        ("n_tq_alice_fx", "alicefx"),
+        ("n_tq_aim_hud", "aimhud"),
         ("n_tq_other", "other"),
     ]
     .iter()
@@ -406,6 +409,65 @@ fn entry(name: &str, v: &[f64]) -> serde_json::Value {
     }
 }
 
+/// One "BENCH" line for a whole run, so a benchmark over many levels can be
+/// read without the full reports: frame time (mean / median / 95th
+/// percentile), CPU, GPU wait, counts, load time, then the slowest phases and
+/// parts by mean.
+fn summary_line(map: &str, report: &BTreeMap<&str, serde_json::Value>) -> String {
+    use std::fmt::Write;
+    let get = |label: &str, field: &str| {
+        report
+            .get(label)
+            .and_then(|v| v.get(field))
+            .and_then(serde_json::Value::as_f64)
+    };
+    let mut line = format!("BENCH {map}");
+    if let (Some(mean), Some(median), Some(p95)) = (
+        get("frame_interval", "mean_ms"),
+        get("frame_interval", "median_ms"),
+        get("frame_interval", "p95_ms"),
+    ) {
+        let _ = write!(
+            line,
+            " fps={:.1} frame={mean:.1}/{median:.1}/{p95:.1}",
+            1000. / mean.max(1.)
+        );
+    }
+    for (label, field, name) in [
+        ("frame_cpu", "mean_ms", "cpu"),
+        ("gpu_wait_world", "mean_ms", "gpu_wait"),
+        ("present", "mean_ms", "present"),
+        ("n_draw_calls", "mean", "draws"),
+        ("n_transparent_draws", "mean", "tdraws"),
+        ("n_triangles", "mean", "tris"),
+        ("n_transparent_triangles", "mean", "ttris"),
+        ("n_lights", "mean", "lights"),
+    ] {
+        if let Some(v) = get(label, field) {
+            let _ = write!(line, " {name}={v:.1}");
+        }
+    }
+    if let Some(wall) = report
+        .get("initial_load")
+        .and_then(|v| v.get("wall_ms"))
+        .and_then(serde_json::Value::as_f64)
+    {
+        let _ = write!(line, " load={:.1}s", wall / 1000.);
+    }
+    let shown = ["frame_interval", "frame_cpu", "present", "gpu_wait_world", "gpu_wait"];
+    let mut slow = report
+        .keys()
+        .filter(|label| !label.starts_with("n_") && !shown.contains(label))
+        .filter_map(|label| get(label, "mean_ms").map(|m| (*label, m)))
+        .filter(|(_, m)| *m >= 0.5)
+        .collect::<Vec<_>>();
+    slow.sort_by(|a, b| b.1.total_cmp(&a.1));
+    line.push_str(" |");
+    for (label, m) in slow.into_iter().take(14) {
+        let _ = write!(line, " {label}={m:.1}");
+    }
+    line
+}
 pub fn report(map: &str) -> anyhow::Result<()> {
     if !enabled() {
         return Ok(());
@@ -426,6 +488,7 @@ pub fn report(map: &str) -> anyhow::Result<()> {
             "wall_ms":ms(s.wall), "unattributed_ms":ms(s.wall.saturating_sub(s.accounted)), "stages":stages
         }));
     });
+    println!("{}", summary_line(map, &report));
     let dir = std::path::PathBuf::from(std::env::var_os("LOOKING_GLASS_FRAME_PROFILE").unwrap());
     std::fs::create_dir_all(&dir)?;
     std::fs::write(

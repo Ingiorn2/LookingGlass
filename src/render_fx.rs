@@ -291,6 +291,9 @@ fn transparent_source() -> &'static str {
         "p09b_alice_npcs" => "n_tq_level_art",
         "p09c1_level_art" | "p09c2_impacts" => "n_tq_pickups",
         "p09c3_power_pickups" => "n_tq_effects",
+        "p09d1_transparent_world" => "n_tq_level_fx",
+        "p09d2_level_effects" => "n_tq_alice_fx",
+        "p09d3_alice_effects" => "n_tq_aim_hud",
         _ => "n_tq_other",
     }
 }
@@ -488,7 +491,14 @@ pub fn effect(mesh: &Mesh, blend: Blend) {
         draw_mesh(mesh);
         return;
     }
-    let mesh = copy_mesh(mesh);
+    effect_owned(copy_mesh(mesh), blend);
+}
+/// `effect` for a mesh built just for it, without copying it again.
+pub fn effect_owned(mesh: Mesh, blend: Blend) {
+    if !active() {
+        draw_mesh(&mesh);
+        return;
+    }
     // Source-alpha/additive is equivalent to the former shader's premultiply,
     // including the texture alpha (not only the vertex fade).
     let blend = if blend == Blend::Add {

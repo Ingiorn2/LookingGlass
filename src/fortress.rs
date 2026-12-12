@@ -39,6 +39,9 @@ struct Object {
     base: Vec3,
     solid: bool,
     collider: Collider,
+    /// Solid brushes solved once, placed cheaply while the room splits or a
+    /// fulcrum tilts (LOOKING_GLASS_CACHED_SHAPES=0 rebuilds from the map).
+    shape: crate::collision::model_shape::Template,
     fulcrum: Option<crate::fulcrum::Params>,
 }
 pub struct Fortress {
@@ -153,6 +156,7 @@ impl Fortress {
                 model,
                 base,
                 collider: Collider::model(map, model, p, r, true)?,
+                shape: crate::collision::model_shape::Template::brush_model(map, model)?,
             });
         }
         Ok(Self {
@@ -281,7 +285,11 @@ impl Fortress {
         for o in &mut self.objects {
             if o.solid {
                 let (p, r) = pose(&o.name, o.base, &self.state);
-                o.collider = Collider::model(map, o.model, p, r, true)?;
+                o.collider = if crate::village::cached_shapes() {
+                    o.shape.at(p, r)
+                } else {
+                    Collider::model(map, o.model, p, r, true)?
+                };
             }
         }
         Ok(())

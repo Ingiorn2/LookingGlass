@@ -78,6 +78,9 @@ struct Spec {
     random_roll: bool,
     sphere: bool,
     start_off: bool,
+    /// `collision`: the original only stops emitter particles at walls when
+    /// the emitter asks for it (2 of the game's 584 emitters do).
+    collision: bool,
 }
 impl Default for Spec {
     fn default() -> Self {
@@ -108,6 +111,7 @@ impl Default for Spec {
             random_roll: false,
             sphere: false,
             start_off: false,
+            collision: false,
         }
     }
 }
@@ -226,6 +230,7 @@ fn parse(text: &str) -> Vec<Spec> {
             "randomroll" => s.random_roll = true,
             "sphere" => s.sphere = true,
             "startoff" => s.start_off = true,
+            "collision" => s.collision = true,
             _ => {}
         }
     }
@@ -456,6 +461,12 @@ pub struct Steam {
     puffs: Vec<Puff>,
     seed: u32,
     materials: Vec<std::rc::Rc<Material>>,
+}
+/// LOOKING_GLASS_PARTICLE_SWEEP=1: stop every emitter particle at walls, as
+/// Looking Glass did before (one collision sweep per particle per frame).
+fn sweep_all() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOOKING_GLASS_PARTICLE_SWEEP").is_ok_and(|v| v.trim() == "1"))
 }
 fn random(seed: &mut u32) -> f32 {
     *seed ^= *seed << 13;
@@ -847,6 +858,7 @@ impl Steam {
             // The enclosed pixie requests axis bounds, not world collision.
             // Its casing still occludes the sprite through the depth buffer.
             if self.emitters[p.emitter].spec.constrain.is_none()
+                && (self.emitters[p.emitter].spec.collision || sweep_all())
                 && world.sweep(p.position, next, Vec3::ZERO).fraction < 1.
             {
                 p.age = p.life;
@@ -927,8 +939,12 @@ impl Steam {
         let up = right.cross(direction).normalize_or_zero();
         let p = &self.puffs[index];
         let e = &self.emitters[p.emitter];
-        gl_use_material(&self.materials[usize::from(e.additive)]);
         let radius = p.size * (1. + e.spec.growth * p.age).max(0.);
+        // Off-screen sprites would only be dropped later, triangle by triangle.
+        if crate::render_fx::active() && !crate::render_fx::maybe_visible(p.position, radius * 1.5) {
+            return;
+        }
+        gl_use_material(&self.materials[usize::from(e.additive)]);
         let x = (right * p.roll.cos() + up * p.roll.sin()) * radius;
         let y = (-right * p.roll.sin() + up * p.roll.cos()) * radius;
         let opacity = e.spec.alpha
@@ -951,8 +967,8 @@ impl Steam {
             normal: Vec4::ZERO,
         })
         .collect();
-        crate::render_fx::effect(
-            &Mesh {
+        crate::render_fx::effect_owned(
+            Mesh {
                 vertices,
                 indices: vec![0, 1, 2, 0, 2, 3],
                 texture: Some(e.textures[e.stage.frame(p.age)].clone()),
