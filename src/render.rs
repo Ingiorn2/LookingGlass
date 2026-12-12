@@ -1740,6 +1740,7 @@ impl Scene {
         self.update_ropes_many(dt, hand.as_slice(), transforms);
     }
     pub fn update_ropes_many(&mut self, dt: f32, hands: &[(usize, crate::rope::Grip)], transforms: &[(usize, Vec3, Quat)]) {
+        let _profile = crate::frame_profile::part("ropes");
         for shape in &mut self.rope_shapes {
             let grips = hands.iter().filter(|h| h.0 == shape.model).map(|h| h.1).collect::<Vec<_>>();
             shape.update_many(dt, &grips, &self.world);

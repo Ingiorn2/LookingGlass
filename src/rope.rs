@@ -127,6 +127,17 @@ pub struct Strand {
     remaining: f32,
     grip: Option<Vec3>,
     display_grips: Vec<Grip>,
+    /// Physics steps in a row in which no point moved noticeably. A free
+    /// rope that has hung still for two seconds stays exactly where it is
+    /// until it is grabbed, so its steps (a collision sweep per point, 120
+    /// times a second) are skipped. LOOKING_GLASS_ROPE_SLEEP=0 keeps them.
+    quiet: u32,
+}
+/// Steps of stillness after which a free rope sleeps.
+const SLEEP_STEPS: u32 = 240;
+fn rope_sleep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOOKING_GLASS_ROPE_SLEEP").map_or(true, |v| v.trim() != "0"))
 }
 impl Strand {
     pub fn new(r: &Rope) -> Self {
@@ -143,6 +154,7 @@ impl Strand {
             remaining: 0.,
             grip: None,
             display_grips: Vec::new(),
+            quiet: 0,
         }
     }
     pub fn update(&mut self, dt: f32, grip: Option<Vec3>, world: &World) {
@@ -150,6 +162,11 @@ impl Strand {
             return;
         }
         self.display_grips.clear();
+        if grip.is_some() || self.grip.is_some() {
+            self.quiet = 0;
+        } else if self.quiet >= SLEEP_STEPS && rope_sleep() {
+            return;
+        }
         let count = self.points.len() - 1;
         let spacing = self.length / count as f32;
         if grip.is_some() && self.grip.is_none() {
@@ -226,6 +243,13 @@ impl Strand {
                 );
                 self.points[i] = point;
                 self.previous[i] = point - velocity;
+            }
+            if hand.is_none()
+                && self.points.iter().zip(&self.previous).all(|(p, q)| p.distance_squared(*q) < 1e-4)
+            {
+                self.quiet = self.quiet.saturating_add(1);
+            } else {
+                self.quiet = 0;
             }
         }
         self.grip = grip;

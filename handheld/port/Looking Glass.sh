@@ -83,12 +83,14 @@ PLAY_PROFILE=${PLAY_PROFILE:-1}
 # measured; nocache = send every shader setting to the driver on every draw,
 # as before; strict_order = draw see-through additive effects strictly back to
 # front, as before, instead of grouping same-looking ones; sweep =
-# PARTICLE_SWEEP=1; oldshapes = FAST_MOVERS=0). Several can be combined with
+# PARTICLE_SWEEP=1; oldshapes = FAST_MOVERS=0; nomerge = transparent
+# triangles of one look are not gathered into one draw; ropewake = ropes never
+# sleep). Several can be combined with
 # commas, e.g. "no_lights,no_fog". The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
 BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync"}
-BENCH_SCENES=${BENCH_SCENES:-"gvillage gvillage@-2860,3872,-96,-83 pandemonium pandemonium@-4604,-2580,608,46 fortress1 fortress2@-856,4256,384,-20 skool1@440,2720,80,113 wforest@2008,1304,216,-138 potears1@2616,-408,1456,-175 garden2@1448,-1304,-368,-176 hedge2@784,2724,1028,91 funhouse@1920,-3936,272,167 hatter1@-5080,1680,480,108 jlair1@-4616,3000,2112,-94 centipede1@1272,1512,-600,150 tower2@1184,384,656,149"}
+BENCH_SCENES=${BENCH_SCENES:-"gvillage gvillage@-2860,3872,-96,-83 pandemonium pandemonium@-4604,-2580,608,46 fortress1 fortress2@-856,4256,384,-20 skool1@440,2720,80,113 wforest@2008,1304,216,-138 potears1@2616,-408,1456,-175 garden2@1448,-1304,-368,-176 hedge2@784,2724,1028,91 funhouse@1920,-3936,272,167 hatter1@-5080,1680,480,108 jlair1@-4616,3000,2112,-94 centipede1@1272,1512,-600,150 grounds2@-3280,64,592,-173"}
 # Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
 # the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
 GPU_SYNC=${GPU_SYNC:-1}
@@ -285,6 +287,8 @@ if [ "$BENCHMARK" = "1" ]; then
     case ",$variant," in *,nocache,*) uniform_cache=0 ;; esac
     case ",$variant," in *,sweep,*) sweep=1 ;; esac
     case ",$variant," in *,oldshapes,*) shapes=0 ;; esac
+    merge=1; case ",$variant," in *,nomerge,*) merge=0 ;; esac
+    ropesleep=1; case ",$variant," in *,ropewake,*) ropesleep=0 ;; esac
     start_gptokeyb
     echo "BENCHMARK $n $scene $variant start $(date +%T): $BENCH_FRAMES frames"
     # BENCH_DT: every frame advances the game by 0.05 s, so all runs show
@@ -292,7 +296,8 @@ if [ "$BENCHMARK" = "1" ]; then
     run_game "${game_env[@]}" LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile/$n" \
       LOOKING_GLASS_GPU_SYNC="$sync" LOOKING_GLASS_BENCH_DT=0.05 LOOKING_GLASS_DIAG="$diag" \
       MINIQUAD_UNIFORM_CACHE="$uniform_cache" LOOKING_GLASS_PARTICLE_SWEEP="$sweep" \
-      LOOKING_GLASS_CACHED_SHAPES="$shapes" \
+      LOOKING_GLASS_CACHED_SHAPES="$shapes" LOOKING_GLASS_MERGE_TRANSPARENT="$merge" \
+      LOOKING_GLASS_ROPE_SLEEP="$ropesleep" \
       "$GAMEDIR/looking-glass" "${game_args[@]}" "${args[@]}" --frames "$BENCH_FRAMES" 2>&1 \
       | sed "s/^BENCH /BENCH $n $scene $variant /" | tee -a "$GAMEDIR/profile/summary.txt"
     echo "BENCHMARK $n $scene $variant end $(date +%T)"

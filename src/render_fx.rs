@@ -208,6 +208,116 @@ fn group_additive_runs(order: &mut [(f32, usize, usize)], groups: &[Group]) {
         start = end;
     }
 }
+/// LOOKING_GLASS_MERGE_TRANSPARENT=0 turns off `merge_disjoint_runs`.
+fn merge_disjoint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_MERGE_TRANSPARENT").map_or(true, |v| v.trim() != "0")
+    })
+}
+/// Screen rectangle (normalized device x0, y0, x1, y1) of a triangle, the
+/// whole plane when part of it is behind the eye.
+fn screen_rect(m: Mat4, points: [Vec3; 3]) -> [f32; 4] {
+    let mut r = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for p in points {
+        let c = m * p.extend(1.);
+        if c.w <= 1e-4 {
+            return [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY];
+        }
+        let (x, y) = (c.x / c.w, c.y / c.w);
+        r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+    }
+    // A margin of a few pixels covers rasterization rounding.
+    const MARGIN: f32 = 0.02;
+    [r[0] - MARGIN, r[1] - MARGIN, r[2] + MARGIN, r[3] + MARGIN]
+}
+fn rects_overlap(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+/// Moves each transparent triangle back to the latest earlier run of the
+/// same look, as long as nothing drawn in between can cover the same pixels
+/// (judged by screen rectangles), so that runs of one look go to the graphics
+/// chip as one draw. Blending only depends on the order of surfaces that
+/// overlap on screen, so the picture stays the same. Interleaved looks (for
+/// example see-through actors among particles) otherwise cost one draw call
+/// per triangle.
+fn merge_disjoint_runs(
+    order: Vec<(f32, usize, usize)>,
+    groups: &[Group],
+    m: Mat4,
+) -> Vec<(f32, usize, usize)> {
+    // One id per distinct look; groups with several layers only merge with
+    // themselves (their layers are drawn run by run).
+    let mut looks: Vec<usize> = Vec::new();
+    let style: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .map(|(g, group)| match group.passes.as_slice() {
+            [p] => {
+                if let Some(i) = looks
+                    .iter()
+                    .position(|&r| same_style(p, &groups[r].passes[0]))
+                {
+                    i
+                } else {
+                    looks.push(g);
+                    looks.len() - 1
+                }
+            }
+            _ => usize::MAX - g,
+        })
+        .collect();
+    let additive: Vec<bool> = groups
+        .iter()
+        .map(|g| matches!(g.passes.as_slice(), [p] if p.additive))
+        .collect();
+    struct Run {
+        style: usize,
+        additive: bool,
+        rect: [f32; 4],
+        items: Vec<(f32, usize, usize)>,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    for item in order {
+        let (_, g, t) = item;
+        let mesh = &groups[g].passes[0].mesh;
+        let rect = screen_rect(
+            m,
+            [0, 1, 2].map(|k| mesh.vertices[mesh.indices[t * 3 + k] as usize].position),
+        );
+        let mut target = None;
+        for j in (runs.len().saturating_sub(64)..runs.len()).rev() {
+            let r = &runs[j];
+            if r.style == style[g] {
+                target = Some(j);
+                break;
+            }
+            if rects_overlap(&r.rect, &rect) && !(r.additive && additive[g]) {
+                break;
+            }
+        }
+        match target {
+            Some(j) => {
+                let r = &mut runs[j];
+                r.rect = [
+                    r.rect[0].min(rect[0]),
+                    r.rect[1].min(rect[1]),
+                    r.rect[2].max(rect[2]),
+                    r.rect[3].max(rect[3]),
+                ];
+                r.additive &= additive[g];
+                r.items.push(item);
+            }
+            None => runs.push(Run {
+                style: style[g],
+                additive: additive[g],
+                rect,
+                items: vec![item],
+            }),
+        }
+    }
+    runs.into_iter().flat_map(|r| r.items).collect()
+}
 fn outside(points: [Vec4; 3]) -> bool {
     (0..3).any(|axis| points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w))
 }
@@ -346,6 +456,11 @@ pub fn finish() -> (usize, usize) {
     crate::frame_profile::count("n_transparent_triangles", order.len());
     if !crate::frame_profile::diag("strict_order") {
         group_additive_runs(&mut order, &groups);
+        if merge_disjoint() {
+            if let Some(m) = projection {
+                order = merge_disjoint_runs(order, &groups, m);
+            }
+        }
     }
     let mut runs = 0;
     crate::render::depth_read_only(|| {
