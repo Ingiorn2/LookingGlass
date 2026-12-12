@@ -945,6 +945,10 @@ impl Steam {
             return;
         }
         gl_use_material(&self.materials[usize::from(e.additive)]);
+        crate::frame_profile::count("n_particles_drawn", 1);
+        if e.textures.len() > 1 {
+            crate::frame_profile::count("n_particles_animated", 1);
+        }
         let x = (right * p.roll.cos() + up * p.roll.sin()) * radius;
         let y = (-right * p.roll.sin() + up * p.roll.cos()) * radius;
         let opacity = e.spec.alpha
