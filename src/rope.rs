@@ -127,7 +127,7 @@ pub struct Strand {
     remaining: f32,
     grip: Option<Vec3>,
     display_grips: Vec<Grip>,
-    /// Physics steps in a row in which no point moved noticeably. A free
+    /// Physics steps in a row in which no point moved more than 0.05 units. A free
     /// rope that has hung still for two seconds stays exactly where it is
     /// until it is grabbed, so its steps (a collision sweep per point, 120
     /// times a second) are skipped. LOOKING_GLASS_ROPE_SLEEP=0 keeps them.
@@ -154,7 +154,8 @@ impl Strand {
             remaining: 0.,
             grip: None,
             display_grips: Vec::new(),
-            quiet: 0,
+            // It starts hanging straight down, at rest.
+            quiet: SLEEP_STEPS,
         }
     }
     pub fn update(&mut self, dt: f32, grip: Option<Vec3>, world: &World) {
@@ -245,7 +246,7 @@ impl Strand {
                 self.previous[i] = point - velocity;
             }
             if hand.is_none()
-                && self.points.iter().zip(&before).all(|(p, q)| p.distance_squared(*q) < 1e-4)
+                && self.points.iter().zip(&before).all(|(p, q)| p.distance_squared(*q) < 0.0025)
             {
                 self.quiet = self.quiet.saturating_add(1);
             } else {

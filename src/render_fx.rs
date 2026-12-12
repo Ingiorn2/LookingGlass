@@ -267,6 +267,16 @@ fn merge_disjoint_runs(
             _ => usize::MAX - g,
         })
         .collect();
+    crate::frame_profile::count("n_tq_looks", looks.len());
+    crate::frame_profile::count("n_tq_groups", groups.len());
+    // Looks that differ only by texture (e.g. animated sprite frames).
+    let mut materials: Vec<*const Material> = looks
+        .iter()
+        .map(|&g| Rc::as_ptr(&groups[g].passes[0].material))
+        .collect();
+    materials.sort();
+    materials.dedup();
+    crate::frame_profile::count("n_tq_materials", materials.len());
     let additive: Vec<bool> = groups
         .iter()
         .map(|g| matches!(g.passes.as_slice(), [p] if p.additive))
