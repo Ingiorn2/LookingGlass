@@ -47,6 +47,13 @@ PARTICLE_SWEEP=${PARTICLE_SWEEP:-0}
 # from loading; each frame only the list of its visible triangles is sent.
 # 0 = every vertex is rebuilt and sent again every frame, as before.
 STATIC_WORLD=${STATIC_WORLD:-1}
+# How see-through surfaces (particles, sprites, glassy parts of models) are
+# ordered. look = grouped by look, as the original game's renderer does
+# (a handful of draws instead of hundreds; where two different effects
+# overlap, the nearer one may blend under the farther, as in the original);
+# depth = every triangle strictly back to front (Looking Glass's own way,
+# slow where there are many effects, e.g. the pond and the Hatter).
+TRANSPARENT_ORDER=${TRANSPARENT_ORDER:-look}
 # Music in the main menu before a game starts. auto = the menu soundtrack of
 # the original data (sound/music/intro.mus, the only one no level uses; log.txt
 # says which track played); 0 = silence; or a .mp3 / .mus path inside the game
@@ -89,7 +96,7 @@ PLAY_PROFILE=${PLAY_PROFILE:-1}
 # front, as before, instead of grouping same-looking ones; sweep =
 # PARTICLE_SWEEP=1; oldshapes = FAST_MOVERS=0; nomerge = transparent
 # triangles of one look are not gathered into one draw; ropewake = ropes never
-# sleep; dynamic = STATIC_WORLD=0). Several can be combined with
+# sleep; dynamic = STATIC_WORLD=0; depth = TRANSPARENT_ORDER=depth). Several can be combined with
 # commas, e.g. "no_lights,no_fog". The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
@@ -126,7 +133,7 @@ LOGFILE="$GAMEDIR/log.txt"
 [ "$BENCHMARK" = "1" ] && LOGFILE="$GAMEDIR/log-bench.txt"
 > "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE FAST_MOVERS=$FAST_MOVERS PARTICLE_SWEEP=$PARTICLE_SWEEP STATIC_WORLD=$STATIC_WORLD FORTRESS_SKY=$FORTRESS_SKY WALK_STYLE=$WALK_STYLE PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE FAST_MOVERS=$FAST_MOVERS PARTICLE_SWEEP=$PARTICLE_SWEEP STATIC_WORLD=$STATIC_WORLD TRANSPARENT_ORDER=$TRANSPARENT_ORDER FORTRESS_SKY=$FORTRESS_SKY WALK_STYLE=$WALK_STYLE PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -257,7 +264,7 @@ game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXT
   LOOKING_GLASS_MENU_MUSIC="$MENU_MUSIC" LOOKING_GLASS_FORTRESS_SKY="$FORTRESS_SKY" LOOKING_GLASS_WALK_STYLE="$WALK_STYLE"
   LOOKING_GLASS_HINT_SCALE="$HINT_SCALE"
   LOOKING_GLASS_CACHED_SHAPES="$FAST_MOVERS" LOOKING_GLASS_PARTICLE_SWEEP="$PARTICLE_SWEEP"
-  LOOKING_GLASS_STATIC_WORLD="$STATIC_WORLD")
+  LOOKING_GLASS_STATIC_WORLD="$STATIC_WORLD" LOOKING_GLASS_TRANSPARENT_ORDER="$TRANSPARENT_ORDER")
 [ "$LOOK_CURVE" != "1" ] && game_env+=(LOOKING_GLASS_STICK_LOOK="437.5,$LOOK_CURVE")
 game_args=(--data "$DATADIR")
 
@@ -295,6 +302,7 @@ if [ "$BENCHMARK" = "1" ]; then
     merge=1; case ",$variant," in *,nomerge,*) merge=0 ;; esac
     ropesleep=1; case ",$variant," in *,ropewake,*) ropesleep=0 ;; esac
     staticw="$STATIC_WORLD"; case ",$variant," in *,dynamic,*) staticw=0 ;; esac
+    torder="$TRANSPARENT_ORDER"; case ",$variant," in *,depth,*) torder=depth ;; esac
     start_gptokeyb
     echo "BENCHMARK $n $scene $variant start $(date +%T): $BENCH_FRAMES frames"
     # BENCH_DT: every frame advances the game by 0.05 s, so all runs show
@@ -304,6 +312,7 @@ if [ "$BENCHMARK" = "1" ]; then
       MINIQUAD_UNIFORM_CACHE="$uniform_cache" LOOKING_GLASS_PARTICLE_SWEEP="$sweep" \
       LOOKING_GLASS_CACHED_SHAPES="$shapes" LOOKING_GLASS_MERGE_TRANSPARENT="$merge" \
       LOOKING_GLASS_ROPE_SLEEP="$ropesleep" LOOKING_GLASS_STATIC_WORLD="$staticw" \
+      LOOKING_GLASS_TRANSPARENT_ORDER="$torder" \
       "$GAMEDIR/looking-glass" "${game_args[@]}" "${args[@]}" --frames "$BENCH_FRAMES" 2>&1 \
       | sed "s/^BENCH /BENCH $n $scene $variant /" | tee -a "$GAMEDIR/profile/summary.txt"
     echo "BENCHMARK $n $scene $variant end $(date +%T)"

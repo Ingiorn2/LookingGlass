@@ -208,6 +208,68 @@ fn group_additive_runs(order: &mut [(f32, usize, usize)], groups: &[Group]) {
         start = end;
     }
 }
+/// LOOKING_GLASS_TRANSPARENT_ORDER=depth keeps every transparent triangle in
+/// strict back-to-front order; the default ("look") groups them by look as
+/// the original Quake III-family renderer does (it sorts see-through
+/// surfaces by shader, not by distance).
+fn order_by_look() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_TRANSPARENT_ORDER").map_or(true, |v| v.trim() != "depth")
+    })
+}
+/// Within each stretch of back-to-front order made only of single-layer
+/// surfaces (particles, sprites, see-through parts of models), draws the
+/// triangles look by look: looks in the order of their farthest triangle,
+/// each look back to front. Multi-layer surfaces (water and the like) stay in
+/// place and keep the stretches apart. Overlapping see-through surfaces of
+/// different looks may then blend in another order, as in the original game,
+/// but hundreds of draws become a handful.
+fn group_single_pass_runs(order: &mut [(f32, usize, usize)], groups: &[Group]) {
+    let mut looks: Vec<usize> = Vec::new();
+    let key: Vec<Option<usize>> = groups
+        .iter()
+        .enumerate()
+        .map(|(g, group)| match group.passes.as_slice() {
+            [p] => Some(
+                looks
+                    .iter()
+                    .position(|&r| same_style(p, &groups[r].passes[0]))
+                    .unwrap_or_else(|| {
+                        looks.push(g);
+                        looks.len() - 1
+                    }),
+            ),
+            _ => None,
+        })
+        .collect();
+    let mut start = 0;
+    while start < order.len() {
+        if key[order[start].1].is_none() {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < order.len() && key[order[end].1].is_some() {
+            end += 1;
+        }
+        let mut first = vec![usize::MAX; looks.len()];
+        for (i, &(_, g, _)) in order[start..end].iter().enumerate() {
+            let k = key[g].unwrap();
+            first[k] = first[k].min(i);
+        }
+        let mut indexed: Vec<(usize, usize, (f32, usize, usize))> = order[start..end]
+            .iter()
+            .enumerate()
+            .map(|(i, &item)| (first[key[item.1].unwrap()], i, item))
+            .collect();
+        indexed.sort_by_key(|&(f, i, _)| (f, i));
+        for (slot, (_, _, item)) in order[start..end].iter_mut().zip(indexed) {
+            *slot = item;
+        }
+        start = end;
+    }
+}
 /// LOOKING_GLASS_MERGE_TRANSPARENT=0 turns off `merge_disjoint_runs`.
 fn merge_disjoint() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -465,6 +527,9 @@ pub fn finish() -> (usize, usize) {
     order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     crate::frame_profile::count("n_transparent_triangles", order.len());
     if !crate::frame_profile::diag("strict_order") {
+        if order_by_look() {
+            group_single_pass_runs(&mut order, &groups);
+        }
         group_additive_runs(&mut order, &groups);
         if merge_disjoint() {
             if let Some(m) = projection {
