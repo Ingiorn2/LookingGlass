@@ -160,6 +160,107 @@ struct Batch {
     layers: Vec<Layer>,
     center: Vec3,
     model: Option<usize>,
+    /// Handheld: the batch's layers kept on the GPU (see `StaticGpu`);
+    /// `gpu_checked` once it was decided whether the batch can be.
+    gpu: Option<StaticGpu>,
+    gpu_checked: bool,
+}
+/// A world batch that never moves or changes its vertices (no animation,
+/// deformation, motion or model transform; layers without time- or
+/// view-dependent texture coordinates or opacity) keeps one vertex buffer per
+/// layer on the GPU, filled once. Each frame only the indices of its visible
+/// parts are sent, instead of every vertex of every layer being rebuilt on the
+/// CPU and uploaded again. LOOKING_GLASS_STATIC_WORLD=0 turns it off.
+struct StaticGpu {
+    vertices: Vec<macroquad::miniquad::BufferId>,
+    indices: macroquad::miniquad::BufferId,
+}
+impl Drop for StaticGpu {
+    fn drop(&mut self) {
+        let mut gl = unsafe { get_internal_gl() };
+        // Queued draws may still name these buffers.
+        gl.flush();
+        for b in self.vertices.drain(..).chain([self.indices]) {
+            gl.quad_context.delete_buffer(b);
+        }
+    }
+}
+fn static_world() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOOKING_GLASS_STATIC_WORLD").map_or(true, |v| v.trim() != "0"))
+}
+fn static_layer(spec: &Stage) -> bool {
+    !spec.environment
+        && spec.dot_alpha.is_none()
+        && spec
+            .mods
+            .iter()
+            .all(|m| matches!(m, crate::materials::TcMod::Transform(_) | crate::materials::TcMod::Scale(_)))
+}
+impl StaticGpu {
+    fn build(batch: &mut Batch) -> Option<Self> {
+        use macroquad::miniquad::{BufferSource, BufferType, BufferUsage};
+        let static_batch = batch.model.is_none()
+            && batch.animation.is_none()
+            && batch.deforms.is_empty()
+            && batch.motion.is_none()
+            && !batch.sky
+            && !batch.portal
+            && !batch.layers.is_empty()
+            && !batch.transparent()
+            && batch.base.len() == batch.mesh.vertices.len()
+            && batch.base.len() == batch.normals.len()
+            && batch.base.len() < u16::MAX as usize
+            && batch.layers.iter().all(|l| static_layer(&l.spec));
+        if !static_batch {
+            return None;
+        }
+        // The pose a static batch gets every frame, once.
+        for (v, base) in batch.mesh.vertices.iter_mut().zip(&batch.base) {
+            v.position = base.position;
+            v.uv = base.uv;
+        }
+        let gl = unsafe { get_internal_gl() };
+        let ctx = gl.quad_context;
+        let mut vertices = Vec::with_capacity(batch.layers.len());
+        for layer in &batch.layers {
+            let data: Vec<Vertex> = batch
+                .mesh
+                .vertices
+                .iter()
+                .zip(&batch.base)
+                .zip(&batch.normals)
+                .map(|((v, base), &normal)| {
+                    let mut v = *v;
+                    // Same as the per-frame layer loop; nothing here depends on
+                    // the camera or the time for a static layer.
+                    v.uv = layer.spec.view_uv(base.uv, base.position, normal, Vec3::ZERO, 0.);
+                    v.color = base.color;
+                    v.color[3] = (255. * layer.spec.opacity(normal, Vec3::Z, base.color[3])) as u8;
+                    v
+                })
+                .collect();
+            vertices.push(ctx.new_buffer(
+                BufferType::VertexBuffer,
+                BufferUsage::Immutable,
+                BufferSource::slice(&data),
+            ));
+        }
+        let most = batch
+            .detail
+            .iter()
+            .map(|l| l.indices.len())
+            .chain([batch.full_indices.len()])
+            .max()
+            .unwrap_or(0)
+            .max(3);
+        let indices = ctx.new_buffer(
+            BufferType::IndexBuffer,
+            BufferUsage::Stream,
+            BufferSource::empty::<u16>(most),
+        );
+        Some(Self { vertices, indices })
+    }
 }
 pub struct Scene {
     camera_portals: Vec<camera_portal::Portal>,
@@ -724,6 +825,16 @@ fn draw_batch(
     }
     context.stats.triangles += batch.mesh.indices.len() / 3 * batch.layers.len();
     drop(cull);
+    if !backdrop && transform.is_none() && offset == Vec3::ZERO && static_world() {
+        if !batch.gpu_checked {
+            batch.gpu_checked = true;
+            batch.gpu = StaticGpu::build(batch);
+        }
+        if batch.gpu.is_some() {
+            draw_static(batch, materials, camera, time);
+            return;
+        }
+    }
     let pose = crate::frame_profile::part("wb_pose");
     for (j, (v, base)) in batch.mesh.vertices.iter_mut().zip(&batch.base).enumerate() {
         // Billboards use source UV corners to build geometry. Animated layer
@@ -854,59 +965,7 @@ fn draw_batch(
             }
             continue;
         }
-        material.set_uniform("FxModel", 0_f32);
-        material.set_uniform("FxAppearance", Vec4::ZERO);
-        crate::lighting::apply(
-            material,
-            false,
-            crate::render_fx::active() && layer.lit && !backdrop && !batch.sky,
-        );
-        material.set_uniform(
-            "Lit",
-            if layer.lit && !batch.sky && !backdrop {
-                1_f32
-            } else {
-                0.
-            },
-        );
-        material.set_uniform("ClampUV", if layer.spec.clamp { 1_f32 } else { 0. });
-        material.set_uniform("Cutout", layer.spec.alpha_test as f32);
-        material.set_uniform("CutoutReference", layer.spec.alpha_reference);
-        let gain = layer
-            .spec
-            .rgb
-            .as_ref()
-            .map(|w| w.sample(time))
-            .unwrap_or(1.)
-            .clamp(0., 2.);
-        let rgb = layer.spec.constant_rgb.unwrap_or(Vec3::ONE) * gain;
-        material.set_uniform(
-            "Gain",
-            rgb.extend(
-                layer
-                    .spec
-                    .alpha
-                    .as_ref()
-                    .map(|w| w.sample(time))
-                    .or(layer.spec.constant_alpha)
-                    .unwrap_or(1.)
-                    .clamp(0., 1.),
-            ),
-        );
-        material.set_uniform(
-            "FogMode",
-            if backdrop || batch.sky {
-                -1_f32
-            } else {
-                match layer.spec.blend {
-                    Blend::Add | Blend::AlphaAdd | Blend::ColorAdd => 1.,
-                    Blend::Filter => 2.,
-                    Blend::DoubleFilter => 3.,
-                    Blend::AlphaColor => 4.,
-                    _ => 0.,
-                }
-            },
-        );
+        layer_uniforms(material, layer, batch.sky, backdrop, time);
         gl_use_material(material);
         if batch.mesh.indices.len() < batch.full_indices.len() {
             draw_mesh(&selected_mesh(&batch.mesh, true));
@@ -917,6 +976,111 @@ fn draw_batch(
     if !queued.is_empty() {
         crate::render_fx::submit(queued, true);
     }
+}
+
+/// The shader settings of one world layer (shared by the per-frame and the
+/// static GPU paths).
+fn layer_uniforms(material: &Material, layer: &Layer, sky: bool, backdrop: bool, time: f32) {
+    material.set_uniform("FxModel", 0_f32);
+    material.set_uniform("FxAppearance", Vec4::ZERO);
+    crate::lighting::apply(
+        material,
+        false,
+        crate::render_fx::active() && layer.lit && !backdrop && !sky,
+    );
+    material.set_uniform(
+        "Lit",
+        if layer.lit && !sky && !backdrop {
+            1_f32
+        } else {
+            0.
+        },
+    );
+    material.set_uniform("ClampUV", if layer.spec.clamp { 1_f32 } else { 0. });
+    material.set_uniform("Cutout", layer.spec.alpha_test as f32);
+    material.set_uniform("CutoutReference", layer.spec.alpha_reference);
+    let gain = layer
+        .spec
+        .rgb
+        .as_ref()
+        .map(|w| w.sample(time))
+        .unwrap_or(1.)
+        .clamp(0., 2.);
+    let rgb = layer.spec.constant_rgb.unwrap_or(Vec3::ONE) * gain;
+    material.set_uniform(
+        "Gain",
+        rgb.extend(
+            layer
+                .spec
+                .alpha
+                .as_ref()
+                .map(|w| w.sample(time))
+                .or(layer.spec.constant_alpha)
+                .unwrap_or(1.)
+                .clamp(0., 1.),
+        ),
+    );
+    material.set_uniform(
+        "FogMode",
+        if backdrop || sky {
+            -1_f32
+        } else {
+            match layer.spec.blend {
+                Blend::Add | Blend::AlphaAdd | Blend::ColorAdd => 1.,
+                Blend::Filter => 2.,
+                Blend::DoubleFilter => 3.,
+                Blend::AlphaColor => 4.,
+                _ => 0.,
+            }
+        },
+    );
+}
+/// Draws a batch whose layers are on the GPU (`StaticGpu`): the same
+/// visibility and face tests and shader settings as `draw_batch`, but only the
+/// visible indices go to the driver.
+fn draw_static(batch: &mut Batch, materials: &[Rc<Material>], camera: Vec3, time: f32) {
+    let pose = crate::frame_profile::part("wb_static");
+    if batch.face_side != crate::materials::FaceSide::Both {
+        let mut kept = 0;
+        for i in (0..batch.mesh.indices.len()).step_by(3) {
+            let ids = [
+                batch.mesh.indices[i],
+                batch.mesh.indices[i + 1],
+                batch.mesh.indices[i + 2],
+            ];
+            let points = ids.map(|id| batch.mesh.vertices[id as usize].position);
+            if batch.face_side.visible(points, camera) {
+                batch.mesh.indices[kept..kept + 3].copy_from_slice(&ids);
+                kept += 3;
+            }
+        }
+        batch.mesh.indices.truncate(kept);
+    }
+    if batch.mesh.indices.is_empty() {
+        return;
+    }
+    crate::frame_profile::count("n_static_batches", 1);
+    let gpu = batch.gpu.as_ref().unwrap();
+    for (index, layer) in batch.layers.iter().enumerate() {
+        let solid = layer.spec.alpha_test == 0 && materials.len() >= BLEND_COUNT * 4;
+        let fogless = FOGLESS.with(std::cell::Cell::get) && materials.len() >= BLEND_COUNT * 8;
+        let section = usize::from(solid) + 2 * usize::from(fogless);
+        let material = &materials[layer.material + section * BLEND_COUNT * 2];
+        layer_uniforms(material, layer, false, false, time);
+        gl_use_material(material);
+        let gl = unsafe { get_internal_gl() };
+        gl.quad_gl
+            .texture(Some(&layer.textures[layer.spec.frame(time)]));
+        gl.quad_gl.draw_mode(DrawMode::Triangles);
+        gl.quad_gl.geometry_external(macroquad::ExternalGeometry {
+            vertex_buffer: gpu.vertices[index],
+            index_buffer: gpu.indices,
+            // One upload per batch; later layers draw the same indices.
+            indices: (index == 0).then(|| batch.mesh.indices.clone()),
+            count: batch.mesh.indices.len(),
+        });
+    }
+    drop(pose);
 }
 
 impl Scene {
@@ -1402,7 +1566,9 @@ impl Scene {
                         layers,
                         center: Vec3::ZERO,
                         model: if model == 0 { None } else { Some(model) },
-                    });
+            gpu: None,
+            gpu_checked: false,
+        });
                     // Per-face sky overrides must never absorb later opaque
                     // faces that happen to use the same black material.
                     if !separate {
@@ -1486,7 +1652,9 @@ impl Scene {
                 }],
                 center: Vec3::ZERO,
                 model: Some(rope.model),
-            });
+            gpu: None,
+            gpu_checked: false,
+        });
         }
         let mut sky_props = Vec::new();
         let decoration_start = batches.len();
@@ -1591,7 +1759,9 @@ impl Scene {
                     sky: false,
                     portal: false,
                     model: placement.parent,
-                };
+            gpu: None,
+            gpu_checked: false,
+        };
                 if placement.sky && sky_origin.is_some() {
                     sky_props.push(batch);
                 } else {
@@ -2060,6 +2230,8 @@ pub async fn check_layers(scene: &Scene) -> Result<()> {
                 lit: false,
                 material: blend_index(blend_mode),
             }],
+            gpu: None,
+            gpu_checked: false,
         };
         draw_batch(
             &mut b,

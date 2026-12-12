@@ -43,6 +43,10 @@ FAST_MOVERS=${FAST_MOVERS:-1}
 # 0 = as in the original game: only the emitters that ask for it ("collision",
 # 2 of the game's 584) stop at walls.
 PARTICLE_SWEEP=${PARTICLE_SWEEP:-0}
+# 1 = level geometry that never moves or changes is kept on the graphics chip
+# from loading; each frame only the list of its visible triangles is sent.
+# 0 = every vertex is rebuilt and sent again every frame, as before.
+STATIC_WORLD=${STATIC_WORLD:-1}
 # Music in the main menu before a game starts. auto = the menu soundtrack of
 # the original data (sound/music/intro.mus, the only one no level uses; log.txt
 # says which track played); 0 = silence; or a .mp3 / .mus path inside the game
@@ -85,11 +89,11 @@ PLAY_PROFILE=${PLAY_PROFILE:-1}
 # front, as before, instead of grouping same-looking ones; sweep =
 # PARTICLE_SWEEP=1; oldshapes = FAST_MOVERS=0; nomerge = transparent
 # triangles of one look are not gathered into one draw; ropewake = ropes never
-# sleep). Several can be combined with
+# sleep; dynamic = STATIC_WORLD=0). Several can be combined with
 # commas, e.g. "no_lights,no_fog". The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
-BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync"}
+BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync dynamic"}
 BENCH_SCENES=${BENCH_SCENES:-"gvillage gvillage@-2860,3872,-96,-83 pandemonium pandemonium@-4604,-2580,608,46 fortress1 fortress2@-856,4256,384,-20 skool1@440,2720,80,113 wforest@2008,1304,216,-138 potears1@2616,-408,1456,-175 garden2@1448,-1304,-368,-176 hedge2@784,2724,1028,91 funhouse@1920,-3936,272,167 hatter1@-5080,1680,480,108 jlair1@-4616,3000,2112,-94 centipede1@1272,1512,-600,150 grounds2@-3280,64,592,-173"}
 # Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
 # the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
@@ -122,7 +126,7 @@ LOGFILE="$GAMEDIR/log.txt"
 [ "$BENCHMARK" = "1" ] && LOGFILE="$GAMEDIR/log-bench.txt"
 > "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE FAST_MOVERS=$FAST_MOVERS PARTICLE_SWEEP=$PARTICLE_SWEEP FORTRESS_SKY=$FORTRESS_SKY WALK_STYLE=$WALK_STYLE PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE FAST_MOVERS=$FAST_MOVERS PARTICLE_SWEEP=$PARTICLE_SWEEP STATIC_WORLD=$STATIC_WORLD FORTRESS_SKY=$FORTRESS_SKY WALK_STYLE=$WALK_STYLE PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -252,7 +256,8 @@ game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXT
   LOOKING_GLASS_LINUX_PAD=0 LOOKING_GLASS_RUN_TOGGLE="$RUN_TOGGLE"
   LOOKING_GLASS_MENU_MUSIC="$MENU_MUSIC" LOOKING_GLASS_FORTRESS_SKY="$FORTRESS_SKY" LOOKING_GLASS_WALK_STYLE="$WALK_STYLE"
   LOOKING_GLASS_HINT_SCALE="$HINT_SCALE"
-  LOOKING_GLASS_CACHED_SHAPES="$FAST_MOVERS" LOOKING_GLASS_PARTICLE_SWEEP="$PARTICLE_SWEEP")
+  LOOKING_GLASS_CACHED_SHAPES="$FAST_MOVERS" LOOKING_GLASS_PARTICLE_SWEEP="$PARTICLE_SWEEP"
+  LOOKING_GLASS_STATIC_WORLD="$STATIC_WORLD")
 [ "$LOOK_CURVE" != "1" ] && game_env+=(LOOKING_GLASS_STICK_LOOK="437.5,$LOOK_CURVE")
 game_args=(--data "$DATADIR")
 
@@ -289,6 +294,7 @@ if [ "$BENCHMARK" = "1" ]; then
     case ",$variant," in *,oldshapes,*) shapes=0 ;; esac
     merge=1; case ",$variant," in *,nomerge,*) merge=0 ;; esac
     ropesleep=1; case ",$variant," in *,ropewake,*) ropesleep=0 ;; esac
+    staticw="$STATIC_WORLD"; case ",$variant," in *,dynamic,*) staticw=0 ;; esac
     start_gptokeyb
     echo "BENCHMARK $n $scene $variant start $(date +%T): $BENCH_FRAMES frames"
     # BENCH_DT: every frame advances the game by 0.05 s, so all runs show
@@ -297,7 +303,7 @@ if [ "$BENCHMARK" = "1" ]; then
       LOOKING_GLASS_GPU_SYNC="$sync" LOOKING_GLASS_BENCH_DT=0.05 LOOKING_GLASS_DIAG="$diag" \
       MINIQUAD_UNIFORM_CACHE="$uniform_cache" LOOKING_GLASS_PARTICLE_SWEEP="$sweep" \
       LOOKING_GLASS_CACHED_SHAPES="$shapes" LOOKING_GLASS_MERGE_TRANSPARENT="$merge" \
-      LOOKING_GLASS_ROPE_SLEEP="$ropesleep" \
+      LOOKING_GLASS_ROPE_SLEEP="$ropesleep" LOOKING_GLASS_STATIC_WORLD="$staticw" \
       "$GAMEDIR/looking-glass" "${game_args[@]}" "${args[@]}" --frames "$BENCH_FRAMES" 2>&1 \
       | sed "s/^BENCH /BENCH $n $scene $variant /" | tee -a "$GAMEDIR/profile/summary.txt"
     echo "BENCHMARK $n $scene $variant end $(date +%T)"

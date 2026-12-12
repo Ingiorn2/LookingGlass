@@ -234,7 +234,7 @@ impl Strand {
                     }
                 }
             }
-            for (i, from) in before.into_iter().enumerate().skip(pinned + 1) {
+            for (i, from) in before.iter().copied().enumerate().skip(pinned + 1) {
                 let (point, velocity) = slide_particle(
                     world,
                     from,
@@ -245,7 +245,7 @@ impl Strand {
                 self.previous[i] = point - velocity;
             }
             if hand.is_none()
-                && self.points.iter().zip(&self.previous).all(|(p, q)| p.distance_squared(*q) < 1e-4)
+                && self.points.iter().zip(&before).all(|(p, q)| p.distance_squared(*q) < 1e-4)
             {
                 self.quiet = self.quiet.saturating_add(1);
             } else {
