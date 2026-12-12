@@ -441,6 +441,7 @@ fn fixture(spawn: Spawn, map: &str) -> Actor {
         watch: Default::default(),
         mouth: 0.,
         story_visible: false,
+        vanish: 0.,
         speaking: false,
         ending_talk: false,
         model: 0,

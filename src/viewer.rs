@@ -759,6 +759,8 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
     let mut menu = false;
     let mut inventory_menu = false;
     let mut help_until = 0.0;
+    // Weapon::Fire tells nearby actors at most once a second.
+    let mut next_noise = 0f32;
     let mut fullbright = false;
     let mut selected = current;
     let mut chapters = crate::chapters::Chapters::default();
@@ -963,6 +965,9 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
             // Consume Escape before entering the separate modal frame loop. No
             // physics, story, enemies, power-up timers or world clocks run there.
             next_frame().await;
+            // The original's Escape menu is its main menu, and its music plays
+            // there over the paused level, as before a game starts.
+            audio.front_music(&mut assets, true);
             let action = escape_menu
                 .run(&mut preferences, &mut audio, &store, pos, yaw, &mut input)
                 .await;
@@ -1057,6 +1062,12 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                         new_game_requested = Some(difficulty);
                     }
                 }
+            }
+            if escape_menu.page.is_none()
+                || new_game_requested.is_some()
+                || chapter_requested.is_some()
+            {
+                audio.front_music(&mut assets, false);
             }
             clock.pause();
             input.suppress();
@@ -2778,6 +2789,14 @@ pub async fn run(mut assets: Assets, mut options: Options) -> Result<()> {
                     crate::powerups::Kind::Tea => "sound/item/tea/powerup.wav",
                     crate::powerups::Kind::Glass => "sound/item/glass/powerup.wav",
                 });
+            }
+        }
+        next_noise = (next_noise - world_dt).max(0.);
+        if !weapon_sounds.is_empty() && next_noise <= 0. && !stats.ignores_alice() {
+            next_noise = 1.;
+            npcs.hear(player.eye());
+            if let Some(s) = &mut interactions.encounters {
+                s.hear(player.eye());
             }
         }
         for sound in weapon_sounds {

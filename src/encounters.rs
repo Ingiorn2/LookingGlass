@@ -226,8 +226,10 @@ impl Encounters {
             )
         };
         let attack = clip("stand_attack")?;
+        let run = clip("run")?;
         let diamond = Timing {
             sever: None,
+            run: run.distance * d.scale / run.duration().max(0.001),
             alert: clip("alert1")?.duration(),
             attack: attack.duration(),
             hit: attack.frame_time * 5.,
@@ -346,6 +348,14 @@ impl Encounters {
             }
         }
     }
+    /// Alice's weapon noise reaches the club and diamond guards.
+    pub fn hear(&mut self, at: Vec3) {
+        for a in &mut self.actors {
+            if let Enemy::Guard(g) = &mut a.enemy {
+                g.hear(at);
+            }
+        }
+    }
     pub fn provoke_summon(&mut self, id: usize) {
         if let Some(a) = id.checked_sub(BASE).and_then(|i| self.actors.get_mut(i)) {
             match &mut a.enemy {
@@ -432,7 +442,7 @@ pub struct Art {
 mod coop_tests {
     use super::*;
     fn cast() -> Encounters {
-        let timing = Timing { sever: None, alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. };
+        let timing = Timing { sever: None, run: 0., alert: 0.3, attack: 0.8, hit: 0.4, pain: 0.3, death: 1. };
         Encounters {
             identities: vec![crate::entity::Id(7)],
             actors: vec![Actor { enabled: true, name: "guard".into(), active: false,

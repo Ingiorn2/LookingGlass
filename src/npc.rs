@@ -512,6 +512,7 @@ impl Data {
             names.extend(
                 [
                     "walk",
+                    "run",
                     "alert1",
                     "attack1",
                     "pain1",
@@ -564,6 +565,9 @@ impl Data {
         };
         let combat = (name == "cardguard_club").then(|| Timing {
             sever,
+            run: clips
+                .get("run")
+                .map_or(0., |c: &Animation| c.distance * def.scale / c.duration().max(0.001)),
             alert: clips["alert1"].duration(),
             attack: clips["attack1"].duration(),
             hit: clips["attack1"].frame_time * 14.,
@@ -1557,6 +1561,9 @@ impl Model {
         })
     }
 }
+/// How long a level's Cheshire Cat takes to fade once its talk ends: every
+/// map script fades its cats with `fade(2.0, 0.0)`, then `wait(2)` and `remove`.
+const CAT_FADE: f32 = 2.;
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Actor {
     #[serde(default, skip_serializing_if = "crate::electric::inactive")]
@@ -1570,6 +1577,10 @@ struct Actor {
     #[serde(skip)]
     mouth: f32,
     story_visible: bool,
+    /// Seconds left of a hidden cat's fade after its conversation (the
+    /// scripts' `$cat.fade(2.0, 0.0)` before `remove`).
+    #[serde(skip)]
+    vanish: f32,
     speaking: bool,
     #[serde(default)]
     ending_talk: bool,
@@ -2354,6 +2365,7 @@ impl Npcs {
                     },
                     watch: Default::default(),
                     story_visible: false,
+                    vanish: 0.,
                     speaking: false,
                     ending_talk: false,
                     mouth: 0.,
@@ -2552,6 +2564,14 @@ impl Npcs {
             }
             if let Some(g) = &mut a.guard {
                 g.opponents.summon = target;
+            }
+        }
+    }
+    /// Alice's weapon noise reaches the club and diamond guards.
+    pub fn hear(&mut self, at: Vec3) {
+        for a in &mut self.actors {
+            if let Some(g) = &mut a.guard {
+                g.hear(at);
             }
         }
     }
@@ -3175,7 +3195,16 @@ impl Npcs {
                 dt,
                 target.map(|p| Quat::from_rotation_z(-actor.yaw) * (p - actor.target())),
             );
+            let was_visible = actor.story_visible;
             actor.story_visible = cast.contains(&actor.spawn.name.as_str());
+            if actor.story_visible {
+                actor.vanish = 0.;
+            } else if was_visible && actor.spawn.hidden && actor.spawn.model == "c_cheshire" {
+                actor.vanish = CAT_FADE;
+            } else if actor.vanish > 0. {
+                actor.vanish = (actor.vanish - dt).max(0.);
+                actor.time += dt;
+            }
             // Advancing the last line must not immediately reopen the whole
             // conversation. Keep this existing saved cooldown armed throughout
             // automatic conversations too; gameplay time releases it afterward.
@@ -3242,6 +3271,7 @@ impl Npcs {
                 || (self.owns_pandemonium
                     && matches!(actor.spawn.name.as_str(), "rope_cat" | "cards_cat")))
                 && !actor.story_visible
+                && actor.vanish <= 0.
             {
                 continue;
             }
@@ -3457,18 +3487,30 @@ impl Npcs {
                 translation: actor.position(),
                 rotation: Quat::from_rotation_z(actor.yaw),
             };
-            model.draw_pose(
-                &local,
-                actor.mouth,
-                actor.time,
-                true,
-                transform,
-                actor.spawn.scale,
-                fullbright,
-                true,
-                &visual,
-                None,
-            );
+            let fade = if actor.story_visible || actor.vanish <= 0. {
+                0.
+            } else {
+                1. - actor.vanish / CAT_FADE
+            };
+            let mut pose = || {
+                model.draw_pose(
+                    &local,
+                    actor.mouth,
+                    actor.time,
+                    true,
+                    transform,
+                    actor.spawn.scale,
+                    fullbright,
+                    true,
+                    &visual,
+                    None,
+                )
+            };
+            if fade > 0. {
+                self.material.draw_dissolving(fade, pose);
+            } else {
+                pose();
+            }
             model.draw_effects(
                 &clip,
                 at,
@@ -4254,6 +4296,7 @@ mod tests {
             guide: None,
             watch: Default::default(),
             story_visible: false,
+            vanish: 0.,
             speaking: false,
             ending_talk: false,
             mouth: 0.,
