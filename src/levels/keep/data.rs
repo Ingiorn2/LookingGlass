@@ -143,6 +143,7 @@ impl Data {
         let guard = crate::npc::guard_timing(a)?;
         let diamond = crate::combat::Timing {
             sever: None,
+            run: 0.,
             alert: clips["cardguard_diamond/alert1"],
             attack: clips["cardguard_diamond/stand_attack"],
             hit: 0.35,
