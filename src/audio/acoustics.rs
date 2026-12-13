@@ -74,6 +74,11 @@ pub struct Filter<S> {
     channel: usize,
     tail: usize,
     rate: u32,
+    /// The low-pass coefficient for `cutoff_bits`, worked out again only when
+    /// the cutoff changes (an exp() per sample per emitter is too slow for
+    /// the handheld).
+    cutoff_bits: u32,
+    alpha: f32,
 }
 impl<S: Source<Item = f32>> Filter<S> {
     pub fn new(source: S, controls: Arc<Controls>) -> Self {
@@ -90,6 +95,8 @@ impl<S: Source<Item = f32>> Filter<S> {
             channel: 0,
             tail: 0,
             rate,
+            cutoff_bits: u32::MAX,
+            alpha: 1.,
         }
     }
 }
@@ -107,8 +114,12 @@ impl<S: Source<Item = f32>> Iterator for Filter<S> {
             }
         };
         let ch = self.channel;
-        let cutoff = f32::from_bits(self.controls.cutoff.load(Ordering::Relaxed));
-        let alpha = 1. - (-std::f32::consts::TAU * cutoff / self.rate as f32).exp();
+        let bits = self.controls.cutoff.load(Ordering::Relaxed);
+        if bits != self.cutoff_bits {
+            self.cutoff_bits = bits;
+            self.alpha = 1. - (-std::f32::consts::TAU * f32::from_bits(bits) / self.rate as f32).exp();
+        }
+        let alpha = self.alpha;
         self.low[ch] += alpha * (dry - self.low[ch]);
         let wet = f32::from_bits(self.controls.wet.load(Ordering::Relaxed));
         let buffer = &mut self.delays[ch];

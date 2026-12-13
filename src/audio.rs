@@ -1008,7 +1008,10 @@ impl Audio {
                     * (1. - 0.7 * e.obstruction)
                     * 0.5,
             );
-            set_paused(&e.sink, paused);
+            // An emitter out of earshot is paused: its sound chain (filter,
+            // echo) costs mixer time on every sample even at zero volume, and
+            // a level such as the pond has 65 of them.
+            set_paused(&e.sink, paused || attenuation <= 0.);
             if e.spec.random && !paused {
                 // RandomSpeaker schedules server events. Existing PCM, music,
                 // speech and loops keep playing; the next emission waits.
@@ -1152,6 +1155,7 @@ impl Audio {
         if self.capture.is_some() { self.monitor.samples.lock().unwrap().clear(); }
     }
     fn queue(&mut self, path: &str, origin: Option<Vec3>, volume: f32) {
+        crate::quake::sound(path);
         let volume = volume
             * match path {
                 "sound/weapon/jackbomb/jackbomb_music.wav" => 0.1,

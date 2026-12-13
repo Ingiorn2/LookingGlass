@@ -38,6 +38,7 @@ pub struct Pass {
 }
 struct Group {
     passes: Vec<Pass>,
+    source: &'static str,
 }
 #[derive(Default)]
 struct Frame {
@@ -181,19 +182,8 @@ pub fn maybe_visible(center: Vec3, radius: f32) -> bool {
 /// order-independent and these surfaces do not write depth, so the picture
 /// stays the same. Particles of several emitters that overlap on screen are
 /// the usual case. LOOKING_GLASS_DIAG=strict_order keeps the plain order.
-fn group_additive_runs(order: &mut [(f32, usize, usize)], groups: &[Group]) {
-    use std::hash::{Hash, Hasher};
-    let keys: Vec<Option<(usize, u64)>> = groups
-        .iter()
-        .map(|g| match g.passes.as_slice() {
-            [p] if p.additive => {
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                p.mesh.texture.as_ref().map(Texture2D::raw_miniquad_id).hash(&mut h);
-                Some((Rc::as_ptr(&p.material) as usize, h.finish()))
-            }
-            _ => None,
-        })
-        .collect();
+fn group_additive_runs(order: &mut [(f32, usize, usize)], k: &LookKeys) {
+    let keys = &k.additive_key;
     let mut start = 0;
     while start < order.len() {
         if keys[order[start].1].is_none() {
@@ -207,6 +197,209 @@ fn group_additive_runs(order: &mut [(f32, usize, usize)], groups: &[Group]) {
         order[start..end].sort_by_key(|&(_, g, t)| (keys[g], g, t));
         start = end;
     }
+}
+/// LOOKING_GLASS_TRANSPARENT_ORDER=depth keeps every transparent triangle in
+/// strict back-to-front order; the default ("look") groups them by look as
+/// the original Quake III-family renderer does (it sorts see-through
+/// surfaces by shader, not by distance).
+fn order_by_look() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_TRANSPARENT_ORDER").map_or(true, |v| v.trim() != "depth")
+    })
+}
+/// Within each stretch of back-to-front order made only of effects and
+/// models (particles, sprites, see-through parts of models, with one layer or
+/// several; world surfaces such as water break the stretches), draws the
+/// triangles look by look: looks in the order of their farthest triangle,
+/// each look back to front. World surfaces stay in place and keep the
+/// stretches apart. Overlapping see-through surfaces of
+/// different looks may then blend in another order, as in the original game,
+/// but hundreds of draws become a handful.
+fn group_single_pass_runs(order: &mut [(f32, usize, usize)], k: &LookKeys) {
+    let key = &k.model_look;
+    let looks = k.model_looks;
+    let mut start = 0;
+    while start < order.len() {
+        if key[order[start].1].is_none() {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < order.len() && key[order[end].1].is_some() {
+            end += 1;
+        }
+        let mut first = vec![usize::MAX; looks];
+        for (i, &(_, g, _)) in order[start..end].iter().enumerate() {
+            let k = key[g].unwrap();
+            first[k] = first[k].min(i);
+        }
+        let mut indexed: Vec<(usize, usize, (f32, usize, usize))> = order[start..end]
+            .iter()
+            .enumerate()
+            .map(|(i, &item)| (first[key[item.1].unwrap()], i, item))
+            .collect();
+        indexed.sort_by_key(|&(f, i, _)| (f, i));
+        for (slot, (_, _, item)) in order[start..end].iter_mut().zip(indexed) {
+            *slot = item;
+        }
+        start = end;
+    }
+}
+/// Per-group look keys for the transparent ordering steps, worked out once
+/// per view.
+struct LookKeys {
+    /// group_additive_runs: single-layer additive surfaces by material and texture.
+    additive_key: Vec<Option<(usize, u64)>>,
+    /// group_single_pass_runs: single-layer model/effect surfaces by look.
+    model_look: Vec<Option<usize>>,
+    model_looks: usize,
+    /// merge_disjoint_runs: one id per look; multi-layer groups only with themselves.
+    style: Vec<usize>,
+    additive: Vec<bool>,
+}
+fn look_keys(groups: &[Group]) -> LookKeys {
+    use std::hash::{Hash, Hasher};
+    // One id per look; a look of several layers matches only the same
+    // layers.
+    let same_look = |a: &Group, b: &Group| {
+        a.passes.len() == b.passes.len() && a.passes.iter().zip(&b.passes).all(|(x, y)| same_style(x, y))
+    };
+    let mut looks: Vec<usize> = Vec::new();
+    let style: Vec<usize> = groups
+        .iter()
+        .enumerate()
+        .map(|(g, group)| {
+            looks.iter().position(|&r| same_look(group, &groups[r])).unwrap_or_else(|| {
+                looks.push(g);
+                looks.len() - 1
+            })
+        })
+        .collect();
+    crate::frame_profile::count("n_tq_looks", looks.len());
+    crate::frame_profile::count("n_tq_groups", groups.len());
+    let mut materials: Vec<*const Material> =
+        looks.iter().map(|&g| Rc::as_ptr(&groups[g].passes[0].material)).collect();
+    materials.sort();
+    materials.dedup();
+    crate::frame_profile::count("n_tq_materials", materials.len());
+    // Model looks are numbered among model looks only, in first-seen order.
+    let mut model_ids = vec![usize::MAX; looks.len()];
+    let mut model_looks = 0;
+    let model_look = groups
+        .iter()
+        .zip(&style)
+        .map(|(group, &st)| match group.passes.as_slice() {
+            [p, ..] if p.model => {
+                if model_ids[st] == usize::MAX {
+                    model_ids[st] = model_looks;
+                    model_looks += 1;
+                }
+                Some(model_ids[st])
+            }
+            _ => None,
+        })
+        .collect();
+    let additive_key = groups
+        .iter()
+        .map(|g| match g.passes.as_slice() {
+            [p] if p.additive => {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                p.mesh.texture.as_ref().map(Texture2D::raw_miniquad_id).hash(&mut h);
+                Some((Rc::as_ptr(&p.material) as usize, h.finish()))
+            }
+            _ => None,
+        })
+        .collect();
+    let additive = groups.iter().map(|g| matches!(g.passes.as_slice(), [p] if p.additive)).collect();
+    LookKeys { additive_key, model_look, model_looks, style, additive }
+}
+/// LOOKING_GLASS_MERGE_TRANSPARENT=0 turns off `merge_disjoint_runs`.
+fn merge_disjoint() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_MERGE_TRANSPARENT").map_or(true, |v| v.trim() != "0")
+    })
+}
+/// Screen rectangle (normalized device x0, y0, x1, y1) of a triangle, the
+/// whole plane when part of it is behind the eye.
+fn screen_rect(m: Mat4, points: [Vec3; 3]) -> [f32; 4] {
+    let mut r = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for p in points {
+        let c = m * p.extend(1.);
+        if c.w <= 1e-4 {
+            return [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY];
+        }
+        let (x, y) = (c.x / c.w, c.y / c.w);
+        r = [r[0].min(x), r[1].min(y), r[2].max(x), r[3].max(y)];
+    }
+    // A margin of a few pixels covers rasterization rounding.
+    const MARGIN: f32 = 0.02;
+    [r[0] - MARGIN, r[1] - MARGIN, r[2] + MARGIN, r[3] + MARGIN]
+}
+fn rects_overlap(a: &[f32; 4], b: &[f32; 4]) -> bool {
+    a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3]
+}
+/// Moves each transparent triangle back to the latest earlier run of the
+/// same look, as long as nothing drawn in between can cover the same pixels
+/// (judged by screen rectangles), so that runs of one look go to the graphics
+/// chip as one draw. Blending only depends on the order of surfaces that
+/// overlap on screen, so the picture stays the same. Interleaved looks (for
+/// example see-through actors among particles) otherwise cost one draw call
+/// per triangle.
+fn merge_disjoint_runs(
+    order: Vec<(f32, usize, usize)>,
+    groups: &[Group],
+    k: &LookKeys,
+    m: Mat4,
+) -> Vec<(f32, usize, usize)> {
+    let (style, additive) = (&k.style, &k.additive);
+    struct Run {
+        style: usize,
+        additive: bool,
+        rect: [f32; 4],
+        items: Vec<(f32, usize, usize)>,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    for item in order {
+        let (_, g, t) = item;
+        let mesh = &groups[g].passes[0].mesh;
+        let rect = screen_rect(
+            m,
+            [0, 1, 2].map(|k| mesh.vertices[mesh.indices[t * 3 + k] as usize].position),
+        );
+        let mut target = None;
+        for j in (runs.len().saturating_sub(64)..runs.len()).rev() {
+            let r = &runs[j];
+            if r.style == style[g] {
+                target = Some(j);
+                break;
+            }
+            if rects_overlap(&r.rect, &rect) && !(r.additive && additive[g]) {
+                break;
+            }
+        }
+        match target {
+            Some(j) => {
+                let r = &mut runs[j];
+                r.rect = [
+                    r.rect[0].min(rect[0]),
+                    r.rect[1].min(rect[1]),
+                    r.rect[2].max(rect[2]),
+                    r.rect[3].max(rect[3]),
+                ];
+                r.additive &= additive[g];
+                r.items.push(item);
+            }
+            None => runs.push(Run {
+                style: style[g],
+                additive: additive[g],
+                rect,
+                items: vec![item],
+            }),
+        }
+    }
+    runs.into_iter().flat_map(|r| r.items).collect()
 }
 fn outside(points: [Vec4; 3]) -> bool {
     (0..3).any(|axis| points.iter().all(|p| p[axis] < -p.w) || points.iter().all(|p| p[axis] > p.w))
@@ -279,7 +472,8 @@ pub fn submit(passes: Vec<Pass>, transparent: bool) {
             return;
         }
         f.vertices += count;
-        f.groups.push(Group { passes });
+        let source = if dump_frame().is_some() { transparent_source() } else { "" };
+        f.groups.push(Group { passes, source });
     });
 }
 /// Which part of the frame is queueing transparent triangles (for the
@@ -291,10 +485,155 @@ fn transparent_source() -> &'static str {
         "p09b_alice_npcs" => "n_tq_level_art",
         "p09c1_level_art" | "p09c2_impacts" => "n_tq_pickups",
         "p09c3_power_pickups" => "n_tq_effects",
+        "p09d1_transparent_world" => "n_tq_level_fx",
+        "p09d2_level_effects" => "n_tq_alice_fx",
+        "p09d3_alice_effects" => "n_tq_aim_hud",
         _ => "n_tq_other",
     }
 }
+/// Diagnostic: LOOKING_GLASS_TQ_DUMP=N prints every transparent draw of
+/// the Nth transparent frame to stderr.
+fn dump_frame() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("LOOKING_GLASS_TQ_DUMP").ok()?.parse().ok())
+}
+thread_local! {
+    static FINISHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+/// LOOKING_GLASS_TRANSPARENT_PLANES=0 turns off splitting the transparent
+/// queue by flat world sheets (water, glass).
+fn split_by_planes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LOOKING_GLASS_TRANSPARENT_PLANES").map_or(true, |v| v.trim() != "0"))
+}
+/// A flat piece of one transparent world surface: its triangles share one
+/// plane, so everything else is wholly behind or in front of it as seen
+/// from the camera.
+struct Sheet {
+    normal: Vec3,
+    distance: f32,
+    center: Vec3,
+    triangles: Vec<(f32, usize, usize)>,
+}
+const SHEET_MIN_TRIANGLES: usize = 4;
+fn triangle_points(groups: &[Group], g: usize, t: usize) -> [Vec3; 3] {
+    let mesh = &groups[g].passes[0].mesh;
+    let i = &mesh.indices[t * 3..t * 3 + 3];
+    [
+        mesh.vertices[i[0] as usize].position,
+        mesh.vertices[i[1] as usize].position,
+        mesh.vertices[i[2] as usize].position,
+    ]
+}
+/// Takes the triangles of world surfaces (not models or effects) that lie
+/// in one plane, at least SHEET_MIN_TRIANGLES of them, out of `order` as
+/// sheets; every other triangle goes to `rest` in its original order.
+fn find_sheets(
+    order: Vec<(f32, usize, usize)>,
+    groups: &[Group],
+    rest: &mut Vec<(f32, usize, usize)>,
+) -> Vec<Sheet> {
+    let mut keyed: std::collections::HashMap<(Option<macroquad::miniquad::TextureId>, usize, [i32; 4]), Vec<(f32, usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut keys = Vec::with_capacity(order.len());
+    for &(d, g, t) in &order {
+        if groups[g].passes[0].model {
+            keys.push(None);
+            continue;
+        }
+        let [a, b, c] = triangle_points(groups, g, t);
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        if n == Vec3::ZERO {
+            keys.push(None);
+            continue;
+        }
+        let first = &groups[g].passes[0];
+        let key = (
+            first.mesh.texture.as_ref().map(Texture2D::raw_miniquad_id),
+            groups[g].passes.len(),
+            [
+                (n.x * 64.).round() as i32,
+                (n.y * 64.).round() as i32,
+                (n.z * 64.).round() as i32,
+                (n.dot(a) * 0.5).round() as i32,
+            ],
+        );
+        keyed.entry(key).or_default().push((d, g, t));
+        keys.push(Some(key));
+    }
+    let mut sheets = Vec::new();
+    let mut taken = std::collections::HashSet::new();
+    for (key, triangles) in keyed {
+        if triangles.len() < SHEET_MIN_TRIANGLES {
+            continue;
+        }
+        let [a, b, c] = triangle_points(groups, triangles[0].1, triangles[0].2);
+        let normal = (b - a).cross(c - a).normalize_or_zero();
+        let center = triangles
+            .iter()
+            .map(|&(_, g, t)| triangle_points(groups, g, t).iter().sum::<Vec3>() / 3.)
+            .sum::<Vec3>()
+            / triangles.len() as f32;
+        taken.insert(key);
+        let mut triangles = triangles;
+        triangles.sort_by_key(|&(_, g, t)| (g, t));
+        sheets.push(Sheet { normal, distance: normal.dot(center), center, triangles });
+    }
+    for (item, key) in order.into_iter().zip(keys) {
+        if !key.is_some_and(|k| taken.contains(&k)) {
+            rest.push(item);
+        }
+    }
+    // Largest sheets split first.
+    sheets.sort_by(|a, b| b.triangles.len().cmp(&a.triangles.len()));
+    sheets
+}
+/// Painter's order around sheets: for the largest sheet, whatever lies on
+/// the far side of its plane is drawn first, then the sheet in one run,
+/// then what lies on the camera's side; each side is ordered the same way
+/// by its own sheets. What is left between sheets keeps its usual order.
+/// A triangle (or another sheet) goes by its center.
+fn painter(
+    items: Vec<((f32, usize, usize), Vec3)>,
+    mut sheets: Vec<Sheet>,
+    camera: Vec3,
+    tidy: &dyn Fn(Vec<(f32, usize, usize)>) -> Vec<(f32, usize, usize)>,
+    out: &mut Vec<(f32, usize, usize)>,
+) {
+    if sheets.is_empty() {
+        out.extend(tidy(items.into_iter().map(|(i, _)| i).collect()));
+        return;
+    }
+    let sheet = sheets.remove(0);
+    let camera_side = sheet.normal.dot(camera) - sheet.distance;
+    // Items with the same sign as the camera are on its side (front).
+    let front_of = |p: Vec3| (sheet.normal.dot(p) - sheet.distance) * camera_side > 0.;
+    let (mut back, mut front) = (Vec::new(), Vec::new());
+    for item in items {
+        if front_of(item.1) {
+            front.push(item);
+        } else {
+            back.push(item);
+        }
+    }
+    let (mut back_sheets, mut front_sheets) = (Vec::new(), Vec::new());
+    for s in sheets {
+        if front_of(s.center) {
+            front_sheets.push(s);
+        } else {
+            back_sheets.push(s);
+        }
+    }
+    painter(back, back_sheets, camera, tidy, out);
+    out.extend(sheet.triangles);
+    painter(front, front_sheets, camera, tidy, out);
+}
 pub fn finish() -> (usize, usize) {
+    let frame_no = FINISHED.with(|c| {
+        c.set(c.get() + 1);
+        c.get()
+    });
+    let dump = dump_frame() == Some(frame_no);
     let (groups, camera, direction, dropped, projection) = FRAME.with(|f| {
         let mut f = f.borrow_mut();
         (
@@ -318,6 +657,7 @@ pub fn finish() -> (usize, usize) {
     }
     // Sorting triangles rather than whole objects fixes effects on opposite sides
     // of one water surface. All layers of a triangle stay in authored order.
+    let sort_part = crate::frame_profile::part("tq_sort");
     let mut order = Vec::new();
     for (g, group) in groups.iter().enumerate() {
         let mesh = &group.passes[0].mesh;
@@ -342,8 +682,35 @@ pub fn finish() -> (usize, usize) {
     order.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
     crate::frame_profile::count("n_transparent_triangles", order.len());
     if !crate::frame_profile::diag("strict_order") {
-        group_additive_runs(&mut order, &groups);
+        let keys = look_keys(&groups);
+        let tidy = |mut part: Vec<(f32, usize, usize)>| {
+            if order_by_look() {
+                group_single_pass_runs(&mut part, &keys);
+            }
+            group_additive_runs(&mut part, &keys);
+            if merge_disjoint() {
+                if let Some(m) = projection {
+                    part = merge_disjoint_runs(part, &groups, &keys, m);
+                }
+            }
+            part
+        };
+        order = if split_by_planes() {
+            let mut items = Vec::new();
+            let sheets = find_sheets(order, &groups, &mut items);
+            crate::frame_profile::count("n_tq_sheets", sheets.len());
+            let mut out = Vec::with_capacity(items.len());
+            let items = items
+                .into_iter()
+                .map(|i| (i, triangle_points(&groups, i.1, i.2).iter().sum::<Vec3>() / 3.))
+                .collect();
+            painter(items, sheets, camera, &tidy, &mut out);
+            out
+        } else {
+            tidy(order)
+        };
     }
+    drop(sort_part);
     let mut runs = 0;
     crate::render::depth_read_only(|| {
         let mut start = 0;
@@ -371,6 +738,22 @@ pub fn finish() -> (usize, usize) {
                 }
                 let indices = (0..vertices.len() as u16).collect();
                 runs += 1;
+                if dump {
+                    eprintln!(
+                        "TQ {runs} single src={} model={} add={} tex={:?} tris={} groups={} depth={:.0}",
+                        groups[group].source,
+                        p.model,
+                        p.additive,
+                        p.mesh.texture.as_ref().map(|t| t.raw_miniquad_id()),
+                        end - start,
+                        {
+                            let mut g: Vec<_> = order[start..end].iter().map(|o| o.1).collect();
+                            g.dedup();
+                            g.len()
+                        },
+                        order[start].0
+                    );
+                }
                 draw_pass(
                     &Pass {
                         cutout_reference: p.cutout_reference,
@@ -395,12 +778,79 @@ pub fn finish() -> (usize, usize) {
                 start = end;
                 continue;
             }
-            while end < order.len() && order[end].1 == group {
+            let mut mixed = false;
+            while end < order.len() && end - start < 20000 {
+                let next = order[end].1;
+                if next != group {
+                    let other = &groups[next].passes;
+                    if other.len() != passes.len() || !passes.iter().zip(other).all(|(a, b)| same_style(a, b)) {
+                        break;
+                    }
+                    mixed = true;
+                }
                 end += 1;
+            }
+            if mixed {
+                // Several surfaces of one look (pieces of one pond): one
+                // draw per layer for all of them.
+                for (k, p) in passes.iter().enumerate() {
+                    let mut vertices = Vec::with_capacity((end - start) * 3);
+                    for &(_, g, t) in &order[start..end] {
+                        let mesh = &groups[g].passes[k].mesh;
+                        vertices.extend(
+                            mesh.indices[t * 3..t * 3 + 3]
+                                .iter()
+                                .map(|&i| mesh.vertices[i as usize]),
+                        );
+                    }
+                    let indices = (0..vertices.len() as u16).collect();
+                    runs += 1;
+                    draw_pass(
+                        &Pass {
+                            cutout_reference: p.cutout_reference,
+                            mesh: Mesh { vertices, indices, texture: p.mesh.texture.clone() },
+                            material: p.material.clone(),
+                            lit: p.lit,
+                            clamp: p.clamp,
+                            cutout: p.cutout,
+                            gain: p.gain,
+                            fog: p.fog,
+                            model: p.model,
+                            appearance: p.appearance,
+                            filter_fade: p.filter_fade,
+                            additive: p.additive,
+                        },
+                        None,
+                    );
+                }
+                start = end;
+                continue;
             }
             let mut indices = Vec::with_capacity((end - start) * 3);
             for &(_, _, t) in &order[start..end] {
                 indices.extend_from_slice(&passes[0].mesh.indices[t * 3..t * 3 + 3]);
+            }
+            if dump {
+                let m = &passes[0].mesh;
+                let v = |i: usize| m.vertices[m.indices[i] as usize].position;
+                let n = (v(1) - v(0)).cross(v(2) - v(0)).normalize_or_zero();
+                let dev = m.vertices.iter().map(|x| (x.position - v(0)).dot(n).abs()).fold(0f32, f32::max);
+                eprintln!(
+                    "TQP normal={n:.2} d={:.0} dev={dev:.1} gtris={} first={:.0}",
+                    n.dot(v(0)),
+                    m.indices.len() / 3,
+                    v(0)
+                );
+                eprintln!(
+                    "TQ {} multi src={} model={} passes={} tex={:?} tris={} depth={:.0}",
+                    runs + 1,
+                    groups[group].source,
+                    passes[0].model,
+                    passes.len(),
+                    passes[0].mesh.texture.as_ref().map(|t| t.raw_miniquad_id()),
+                    end - start,
+                    order[start].0
+                );
             }
             for p in passes {
                 runs += 1;
@@ -488,7 +938,14 @@ pub fn effect(mesh: &Mesh, blend: Blend) {
         draw_mesh(mesh);
         return;
     }
-    let mesh = copy_mesh(mesh);
+    effect_owned(copy_mesh(mesh), blend);
+}
+/// `effect` for a mesh built just for it, without copying it again.
+pub fn effect_owned(mesh: Mesh, blend: Blend) {
+    if !active() {
+        draw_mesh(&mesh);
+        return;
+    }
     // Source-alpha/additive is equivalent to the former shader's premultiply,
     // including the texture alpha (not only the vertex fade).
     let blend = if blend == Blend::Add {
@@ -755,6 +1212,128 @@ fn skin_timed(mesh: &Mesh, clock: Option<f32>, alpha: f32) {
         passes,
         surface.transparent || (clock.is_none() && alpha < 1.),
     );
+}
+
+/// Whether a material layer can be mapped by the skinned vertex shader: its
+/// texture coordinates are an affine function of the authored ones (worked
+/// out per draw) and its opacity does not depend on the view.
+fn gpu_layer(stage: &Stage) -> bool {
+    !stage.environment
+        && stage.vector_uv.is_none()
+        && stage.dot_alpha.is_none()
+        && !stage.mods.iter().any(|m| matches!(m, crate::materials::TcMod::Turb(_)))
+}
+/// The affine map of a layer's texture coordinates at `time`.
+fn uv_affine(stage: &Stage, time: f32) -> (Vec4, Vec4) {
+    let o = stage.uv(Vec2::ZERO, Vec3::ZERO, time);
+    let x = stage.uv(Vec2::X, Vec3::ZERO, time) - o;
+    let y = stage.uv(Vec2::Y, Vec3::ZERO, time) - o;
+    (vec4(x.x, y.x, x.y, y.y), vec4(o.x, o.y, 0., 0.))
+}
+/// Draws an opaque model surface skinned on the graphics chip (see
+/// `gpu_skin`). False when this surface or frame needs the CPU path, which
+/// the caller then takes.
+pub(crate) fn skin_gpu(
+    texture: Option<&Texture2D>,
+    buffers: &crate::gpu_skin::Buffers,
+    palette: &[Vec4],
+    origin: Vec4,
+    fullbright: bool,
+) -> bool {
+    if !active() || SKIN_OPACITY.with(|a| a.get()) < 1. {
+        return false;
+    }
+    let surface = texture.and_then(|t| {
+        SURFACES.with(|s| {
+            s.borrow()
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == t.raw_miniquad_id())
+                .and_then(|(_, v)| v.upgrade())
+        })
+    });
+    let (time, appearance) = FRAME.with(|f| {
+        let f = f.borrow();
+        (f.time, f.appearance)
+    });
+    let default_stage;
+    let layers: Vec<(&Stage, Option<&Texture2D>)> = match &surface {
+        Some(surface) => {
+            if surface.transparent || !surface.layers.iter().all(|l| gpu_layer(&l.stage)) {
+                return false;
+            }
+            surface
+                .layers
+                .iter()
+                .map(|l| {
+                    let t = &l.textures[if l.stage.images.is_empty() { 0 } else { l.stage.frame(time) }];
+                    (&l.stage, Some(t))
+                })
+                .collect()
+        }
+        None => {
+            default_stage = Stage { alpha_test: 4, blend: Blend::Opaque, ..Default::default() };
+            vec![(&default_stage, texture)]
+        }
+    };
+    for (stage, layer_texture) in layers {
+        let lit = surface.is_none() || !stage.identity;
+        let Ok(p) = pass_at(
+            Mesh { vertices: Vec::new(), indices: Vec::new(), texture: layer_texture.cloned() },
+            stage,
+            true,
+            lit,
+            appearance,
+            time,
+        ) else {
+            continue;
+        };
+        let index = crate::render::blend_index(stage.blend)
+            + if stage.depth_equal { crate::render::BLEND_COUNT } else { 0 };
+        let Ok(material) = crate::render::skinned_material(index) else {
+            return false;
+        };
+        let (uv0, uv1) = uv_affine(stage, time);
+        let alpha = stage.opacity(Vec3::Z, Vec3::Z, 255);
+        material.set_uniform_array("SkinPalette", palette);
+        material.set_uniform("SkinOrigin", origin);
+        material.set_uniform("SkinUv0", uv0);
+        material.set_uniform("SkinUv1", uv1);
+        material.set_uniform("SkinColor", vec4(if fullbright { 1. } else { 0. }, 0., 0., alpha));
+        let p = Pass { material: material.clone(), ..p };
+        FRAME.with(|f| {
+            let f = f.borrow();
+            let m = &p.material;
+            f.atmosphere.apply(m, f.camera);
+            m.set_uniform("Fullbright", if f.fullbright { 1_f32 } else { 0. });
+            m.set_uniform("Lit", if p.lit { 1_f32 } else { 0. });
+            m.set_uniform("ClampUV", if p.clamp { 1_f32 } else { 0. });
+            m.set_uniform("Cutout", p.cutout);
+            m.set_uniform("CutoutReference", p.cutout_reference);
+            m.set_uniform("Gain", p.gain);
+            m.set_uniform("FogMode", p.fog);
+            m.set_uniform("SkyFade", 0_f32);
+            m.set_uniform("FxModel", 1_f32);
+            m.set_uniform(
+                "FxAppearance",
+                vec4(p.appearance.dissolve, if p.appearance.ghost { 1. } else { 0. }, p.appearance.power, 0.),
+            );
+            crate::lighting::apply(m, true, !f.fullbright && p.lit);
+            gl_use_material(m);
+            let gl = unsafe { get_internal_gl() };
+            gl.quad_gl.texture(p.mesh.texture.as_ref());
+            gl.quad_gl.draw_mode(DrawMode::Triangles);
+            gl.quad_gl.geometry_external(macroquad::ExternalGeometry {
+                vertex_buffer: buffers.vertex,
+                index_buffer: buffers.index,
+                indices: None,
+                count: buffers.count,
+            });
+        });
+        FRAME.with(|f| f.borrow_mut().retained.push((material, p.mesh.texture)));
+    }
+    crate::frame_profile::count("n_gpu_skin_surfaces", 1);
+    true
 }
 
 pub async fn check(assets: &mut Assets) -> Result<()> {

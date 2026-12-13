@@ -146,8 +146,7 @@ impl Funhouse {
                 }
                 "func_fulcrum" => {
                     let tilt = s.fulcrums.get(i).copied().unwrap_or_default();
-                    o.pose.rotation = Quat::from_rotation_y(tilt.y.to_radians())
-                        * Quat::from_rotation_x(tilt.x.to_radians());
+                    o.pose.rotation = crate::fulcrum::rotation(tilt);
                     o.static_support = tilt == Vec2::ZERO;
                 }
                 _ => (),
@@ -396,34 +395,11 @@ impl Funhouse {
         self.saved.time += dt;
         for (i, o) in self.objects.iter().enumerate() {
             if o.class == "func_fulcrum" {
-                let speed = num(&map.entities[o.id], "speed", 48.);
-                let limit = num(&map.entities[o.id], "limit", 90.).clamp(0., 90.);
-                let old = self.saved.fulcrums[i];
+                let m = &map.models[o.model];
+                let params = crate::fulcrum::Params::from_entity(&map.entities[o.id], m.min, m.max);
                 let loads=riders.iter().flatten().filter(|(j,_)|*j==i)
                     .map(|(_,local)|*local).collect::<Vec<_>>();
-                let velocity = if let Some(local) = loads.iter().copied().reduce(|a,b|a+b)
-                    .map(|sum|sum/loads.len() as f32) {
-                    let b = &map.models[o.model];
-                    let span = b.min.abs().max(b.max.abs()).max(Vec3::ONE);
-                    let mut v = vec2(-local.y / span.y, local.x / span.x)
-                        .clamp(Vec2::splat(-1.), Vec2::ONE)
-                        * speed;
-                    if o.flags & 2 != 0 {
-                        v.y = 0.;
-                    }
-                    if o.flags & 4 != 0 {
-                        v.x = 0.;
-                    }
-                    v
-                } else {
-                    -old * num(&map.entities[o.id], "resetspeed", speed * 0.002)
-                        * 20.
-                        * num(&map.entities[o.id], "dampening", 0.95)
-                };
-                let mut tilt = (old + velocity * dt).clamp(Vec2::splat(-limit), Vec2::splat(limit));
-                if loads.is_empty() && tilt.abs().max_element() < 0.01 {
-                    tilt = Vec2::ZERO;
-                }
+                let tilt = params.step(self.saved.fulcrums[i], &loads, dt);
                 self.saved.fulcrums[i] = tilt;
             }
             // 4096 is auto-close, not a lock. Bit 16 excludes Actors, not players.

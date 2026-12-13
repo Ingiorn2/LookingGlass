@@ -15,7 +15,9 @@ pub mod cinema_check;
 pub mod coop_check;
 
 pub fn supported(e: &BTreeMap<String, String>) -> bool {
-    e.get("classname").is_some_and(|c| c == "script_object")
+    // The glass panes at the ends of arch2/arch3 are func_smashablewall bound to
+    // their arch (Setup); they break as SmashableWall does (see `GLASS_HEALTH`).
+    e.get("classname").is_some_and(|c| c == "script_object" || c == "func_smashablewall")
         && e.get("model").is_some_and(|m| m.starts_with('*'))
 }
 fn rot(pitch: f32, yaw: f32, roll: f32) -> Quat {
@@ -71,6 +73,9 @@ pub struct State {
     last_cycle: u8,
     last_from: Option<[Vec3; 3]>,
     pub last_open: bool,
+    /// Glass panes (func_smashablewall) already broken, by targetname.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub smashed: Vec<String>,
 }
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Slide {
@@ -104,6 +109,7 @@ impl Default for State {
             last_cycle: 0,
             last_from: None,
             last_open: false,
+            smashed: Vec::new(),
         }
     }
 }
@@ -113,7 +119,21 @@ struct Object {
     base: Vec3,
     collider: Collider,
     pose: (Vec3, Quat),
+    /// A func_smashablewall: its model bounds and its `smashsound`, if any.
+    glass: Option<(Vec3, Vec3, Option<String>)>,
 }
+/// SmashableWall in fgamex86.dll: Setup makes it take damage, the constructor
+/// gives it 60 health, and without spawnflag 1 its Damage handler breaks it
+/// when a single hit deals at least that much (0x100cc3b0). A body striking
+/// it with mass × speed into the pane of at least `breakvalue` also breaks it
+/// (Touch, 0x100cca30); Looking Glass has no such bodies here.
+pub const GLASS_HEALTH: f32 = 60.;
+/// Hit ids of the glass panes: inside the shootable-trigger range, past any
+/// trigger index.
+pub const GLASS_BASE: usize = crate::interaction::SHOT_BASE + 900_000;
+/// Weapon traces stop at the pane's surface; its target box reaches a little
+/// past it so a swing or a card meets the target before the wall.
+const GLASS_REACH: f32 = 4.;
 pub struct Beyond {
     cinema_data: Option<cinema::Data>,
     pub state: State,
@@ -142,13 +162,19 @@ impl Beyond {
                 continue;
             }
             if supported(e) {
-                let model = e["model"].trim_start_matches('*').parse()?;
+                let model: usize = e["model"].trim_start_matches('*').parse()?;
+                let glass = (e.get("classname").map(String::as_str) == Some("func_smashablewall"))
+                    .then(|| {
+                        let m: &crate::bsp::Model = &map.models[model];
+                        (m.min, m.max, e.get("smashsound").cloned())
+                    });
                 objects.push(Object {
                     name: name.clone(),
                     model,
                     base,
                     collider: Collider::model(map, model, base, Quat::IDENTITY, true)?,
                     pose: (base, Quat::IDENTITY),
+                    glass,
                 });
             }
             if e.get("classname").is_some_and(|s| s == "Objects_Lever") {
@@ -392,6 +418,10 @@ impl Beyond {
             p.z += self.arch_height(index(n, "archpost").unwrap());
         } else if matches!(n, "arch1" | "arch2" | "arch3") {
             p.z += self.arch_height(index(n, "arch").unwrap());
+        } else if matches!(n, "arch2_wall1" | "arch2_wall2") {
+            p.z += self.arch_height(2);
+        } else if matches!(n, "arch3_wall1" | "arch3_wall2") {
+            p.z += self.arch_height(3);
         } else if n == "ragelift" {
             p.z -= 320.;
             // Starting the return cycle fixes its initial descent and phase.
@@ -440,7 +470,40 @@ impl Beyond {
         }
         (p, r)
     }
+    /// The unbroken glass panes as weapon targets, at their current height.
+    pub fn glass_targets(&self) -> Vec<crate::combat::Target> {
+        self.objects
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| !self.state.smashed.contains(&o.name))
+            .filter_map(|(i, o)| {
+                let (min, max, _) = o.glass.as_ref()?;
+                let (p, _) = self.pose(&o.name, o.base);
+                Some(crate::combat::Target {
+                    id: GLASS_BASE + i,
+                    center: p + (*min + *max) * 0.5,
+                    half: (*max - *min) * 0.5 + Vec3::splat(GLASS_REACH),
+                })
+            })
+            .collect()
+    }
+    /// A weapon hit on a pane; breaks it, as the original, when one hit deals
+    /// `GLASS_HEALTH` or more. Returns the pane's smash sound when it breaks.
+    pub fn hit_glass(&mut self, id: usize, damage: f32) -> Option<Events> {
+        let o = self.objects.get(id.checked_sub(GLASS_BASE)?)?;
+        let (_, _, sound) = o.glass.as_ref()?;
+        if self.state.smashed.contains(&o.name) || !(damage >= GLASS_HEALTH) {
+            return Some(Events::default());
+        }
+        println!("Beyond the Wall: {} smashed ({damage:.0} damage)", o.name);
+        let events = Events { sound: sound.clone(), ..Default::default() };
+        self.state.smashed.push(o.name.clone());
+        Some(events)
+    }
     fn visible(&self, n: &str) -> bool {
+        if self.state.smashed.iter().any(|s| s == n) {
+            return false;
+        }
         match n {
             "skymojo" => false,
             "flippydoorportal" => self.arch_time() >= 17.,
@@ -788,6 +851,11 @@ impl Beyond {
         ensure!(
             s.last_from.is_none_or(|v| v.iter().all(|p| p.is_finite())),
             "Invalid door positions"
+        );
+        ensure!(
+            s.smashed.len() <= 4
+                && s.smashed.iter().all(|n| self.objects.iter().any(|o| o.glass.is_some() && &o.name == n)),
+            "Invalid glass panes"
         );
         ensure!(
             (0..3).all(|i| (i + 1..3).all(|j| s.step_slots[i] != s.step_slots[j])),

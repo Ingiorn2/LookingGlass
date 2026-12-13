@@ -757,6 +757,9 @@ fn boo_timing(data: &Data) -> boojum::Timing {
 fn diamond_timing(data: &Data) -> combat::Timing {
     combat::Timing {
         sever: None,
+        run: data.clips.get("run").map_or(0., |c| {
+            c.distance * data.def.scale / c.duration().max(0.001)
+        }),
         alert: data.clips["alert1"].duration(),
         attack: data.clips["stand_attack"].duration(),
         hit: data.clips["stand_attack"].frame_time * 5.,

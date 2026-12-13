@@ -1,8 +1,49 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index fe53e21..ea71ec3 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -145,6 +145,8 @@ pub mod logging {
+ // Use logging facade
+ pub use ::log as logging;
+ pub use miniquad;
++/// Handheld: draws from caller-owned GPU buffers (`QuadGl::geometry_external`).
++pub use quad_gl::ExternalGeometry;
+ 
+ use crate::{
+     color::{colors::*, Color},
 diff --git a/src/quad_gl.rs b/src/quad_gl.rs
-index 79c24be..7bc8fa2 100644
+index 79c24be..37ede6a 100644
 --- a/src/quad_gl.rs
 +++ b/src/quad_gl.rs
-@@ -376,7 +376,9 @@ struct PipelinesStorage {
+@@ -36,6 +36,19 @@ struct DrawCall {
+     uniforms: Option<Vec<u8>>,
+     render_pass: Option<RenderPass>,
+     capture: bool,
++    /// Geometry already on the GPU (handheld): drawn from these buffers
++    /// instead of the batch buffers.
++    external: Option<ExternalGeometry>,
++}
++
++/// A draw from caller-owned GPU buffers (handheld: static world geometry).
++/// `indices`, if given, is uploaded into `index_buffer` when the draw runs,
++/// so several queued draws can reuse one index buffer in order.
++pub struct ExternalGeometry {
++    pub vertex_buffer: miniquad::BufferId,
++    pub index_buffer: miniquad::BufferId,
++    pub indices: Option<Vec<u16>>,
++    pub count: usize,
+ }
+ 
+ impl DrawCall {
+@@ -61,6 +74,7 @@ impl DrawCall {
+             uniforms,
+             render_pass,
+             capture: false,
++            external: None,
+         }
+     }
+ }
+@@ -376,7 +390,9 @@ struct PipelinesStorage {
  }
  
  impl PipelinesStorage {
@@ -13,7 +54,7 @@ index 79c24be..7bc8fa2 100644
      const TRIANGLES_PIPELINE: GlPipeline = GlPipeline(0);
      const LINES_PIPELINE: GlPipeline = GlPipeline(1);
      const TRIANGLES_DEPTH_PIPELINE: GlPipeline = GlPipeline(2);
-@@ -408,7 +410,7 @@ impl PipelinesStorage {
+@@ -408,7 +424,7 @@ impl PipelinesStorage {
          };
  
          let mut storage = PipelinesStorage {
@@ -22,7 +63,42 @@ index 79c24be..7bc8fa2 100644
              pipelines_amount: 0,
          };
  
-@@ -567,6 +569,11 @@ pub struct QuadGl {
+@@ -480,14 +496,28 @@ impl PipelinesStorage {
+         mut uniforms: Vec<UniformDesc>,
+         textures: Vec<String>,
+     ) -> GlPipeline {
++        // Handheld patch: a material with a "SkinPalette" uniform reads the
++        // skinned-model vertex layout (drawn only from caller-owned buffers
++        // with `geometry_external`).
++        let skinned = uniforms.iter().any(|u| u.name == "SkinPalette");
++        let standard = [
++            VertexAttribute::new("position", VertexFormat::Float3),
++            VertexAttribute::new("texcoord", VertexFormat::Float2),
++            VertexAttribute::new("color0", VertexFormat::Byte4),
++            VertexAttribute::new("normal", VertexFormat::Float4),
++        ];
++        let skin = [
++            VertexAttribute::new("texcoord", VertexFormat::Float2),
++            VertexAttribute::new("skinBones", VertexFormat::Float4),
++            VertexAttribute::new("skinW0", VertexFormat::Float4),
++            VertexAttribute::new("skinW1", VertexFormat::Float4),
++            VertexAttribute::new("skinW2", VertexFormat::Float4),
++            VertexAttribute::new("skinW3", VertexFormat::Float4),
++            VertexAttribute::new("skinNormal", VertexFormat::Float4),
++        ];
+         let pipeline = ctx.new_pipeline(
+             &[BufferLayout::default()],
+-            &[
+-                VertexAttribute::new("position", VertexFormat::Float3),
+-                VertexAttribute::new("texcoord", VertexFormat::Float2),
+-                VertexAttribute::new("color0", VertexFormat::Byte4),
+-                VertexAttribute::new("normal", VertexFormat::Float4),
+-            ],
++            if skinned { &skin[..] } else { &standard[..] },
+             shader,
+             params,
+         );
+@@ -567,6 +597,11 @@ pub struct QuadGl {
  
      batch_vertex_buffer: Vec<Vertex>,
      batch_index_buffer: Vec<u16>,
@@ -34,7 +110,7 @@ index 79c24be..7bc8fa2 100644
  }
  
  impl QuadGl {
-@@ -602,6 +609,7 @@ impl QuadGl {
+@@ -602,6 +637,7 @@ impl QuadGl {
              batch_index_buffer: Vec::with_capacity(max_indices),
              max_vertices,
              max_indices,
@@ -42,7 +118,7 @@ index 79c24be..7bc8fa2 100644
          }
      }
  
-@@ -633,12 +641,30 @@ impl QuadGl {
+@@ -633,12 +669,30 @@ impl QuadGl {
              shader_meta.images.push(texture.clone());
          }
  
@@ -77,7 +153,7 @@ index 79c24be..7bc8fa2 100644
          Ok(self.pipelines.make_pipeline(
              ctx,
              shader,
-@@ -676,7 +702,12 @@ impl QuadGl {
+@@ -676,7 +730,12 @@ impl QuadGl {
          self.draw_calls_count = 0;
      }
  
@@ -90,3 +166,80 @@ index 79c24be..7bc8fa2 100644
          let white_texture = self.white_texture;
  
          for _ in 0..self.draw_calls.len() - self.draw_calls_bindings.len() {
+@@ -728,6 +787,13 @@ impl QuadGl {
+                 ctx.begin_default_pass(PassAction::Nothing);
+             }
+ 
++            if let Some(external) = dc.external.as_mut() {
++                if let Some(indices) = external.indices.take() {
++                    if !indices.is_empty() {
++                        ctx.buffer_update(external.index_buffer, BufferSource::slice(&indices));
++                    }
++                }
++            } else {
+             ctx.buffer_update(
+                 bindings.vertex_buffers[0],
+                 BufferSource::slice(
+@@ -742,6 +808,7 @@ impl QuadGl {
+                         [dc.indices_start..(dc.indices_start + dc.indices_count)],
+                 ),
+             );
++            }
+ 
+             bindings.images[0] = dc.texture.unwrap_or(white_texture);
+             bindings.images[1] = self
+@@ -770,7 +837,16 @@ impl QuadGl {
+             } else {
+                 ctx.apply_scissor_rect(0, 0, width as i32, height as i32);
+             }
+-            ctx.apply_bindings(bindings);
++            if let Some(external) = dc.external.as_ref() {
++                let own = (bindings.vertex_buffers[0], bindings.index_buffer);
++                bindings.vertex_buffers[0] = external.vertex_buffer;
++                bindings.index_buffer = external.index_buffer;
++                ctx.apply_bindings(bindings);
++                bindings.vertex_buffers[0] = own.0;
++                bindings.index_buffer = own.1;
++            } else {
++                ctx.apply_bindings(bindings);
++            }
+ 
+             if let Some(ref uniforms) = dc.uniforms {
+                 for i in 0..uniforms.len() {
+@@ -795,6 +871,7 @@ impl QuadGl {
+             dc.indices_count = 0;
+             dc.vertices_start = 0;
+             dc.indices_start = 0;
++            dc.external = None;
+         }
+ 
+         self.draw_calls_count = 0;
+@@ -937,6 +1014,7 @@ impl QuadGl {
+             self.draw_calls[self.draw_calls_count].pipeline = pip;
+             self.draw_calls[self.draw_calls_count].render_pass = self.state.render_pass;
+             self.draw_calls[self.draw_calls_count].capture = self.state.capture;
++            self.draw_calls[self.draw_calls_count].external = None;
+             self.draw_calls[self.draw_calls_count].indices_start = self.batch_index_buffer.len();
+             self.draw_calls[self.draw_calls_count].vertices_start = self.batch_vertex_buffer.len();
+ 
+@@ -955,6 +1033,20 @@ impl QuadGl {
+         dc.texture = self.state.texture;
+     }
+ 
++    /// Queues a draw of `count` indices from caller-owned GPU buffers with the
++    /// current pipeline, uniforms, texture and state, as its own draw call.
++    pub fn geometry_external(&mut self, geometry: ExternalGeometry) {
++        if geometry.count == 0 {
++            return;
++        }
++        self.state.break_batching = true;
++        self.geometry(&[], &[]);
++        let dc = &mut self.draw_calls[self.draw_calls_count - 1];
++        dc.indices_count = geometry.count;
++        dc.external = Some(geometry);
++        self.state.break_batching = true;
++    }
++
+     pub fn delete_pipeline(&mut self, pipeline: GlPipeline) {
+         self.pipelines.delete_pipeline(pipeline);
+     }

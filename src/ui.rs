@@ -26,6 +26,18 @@ fn hint_scale() -> f32 {
             .map_or(1., |v| v.clamp(0.5, 3.))
     })
 }
+/// Extra size for the gameplay HUD (health and Will bars, weapon panel):
+/// LOOKING_GLASS_HUD_SCALE, 0.5 to 3. Handheld screens want it larger.
+pub fn hud_scale() -> f32 {
+    static SCALE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        std::env::var("LOOKING_GLASS_HUD_SCALE")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(1., |v| v.clamp(0.5, 3.))
+    })
+}
 pub fn overlay_scale() -> f32 {
     (screen_height() / 900.).max(1.).min(screen_width() / 900.).clamp(0.6, 4.)
 }

@@ -34,10 +34,32 @@ RUN_TOGGLE=${RUN_TOGGLE:-1}
 # Size of hint boxes ("press X to pick up", rope prompts and notices). 1 = as
 # on a PC monitor; 1.4 = larger, easier to read on the small screen.
 HINT_SCALE=${HINT_SCALE:-1.4}
+# Size of the health/Will bars and weapon panel (1 = as on a 900-pixel-high
+# screen scaled down; 0.5 to 3).
+HUD_SCALE=${HUD_SCALE:-1.4}
+# 1 = opaque model surfaces are posed and lit on the graphics chip; 0 = on
+# the processor, as before (benchmark variant cpu_skin compares).
+GPU_SKIN=${GPU_SKIN:-1}
 # 1 = collision of the village machinery (gears, platforms) is placed from a
 # shape prepared once (much faster). 0 = rebuilt from the map every step, as
 # the engine did originally. Only for comparing if something gets stuck there.
 FAST_MOVERS=${FAST_MOVERS:-1}
+# 1 = every particle of smoke, fire, sparks and so on stops at walls, as
+# Looking Glass did (one collision test per particle per frame, a few ms).
+# 0 = as in the original game: only the emitters that ask for it ("collision",
+# 2 of the game's 584) stop at walls.
+PARTICLE_SWEEP=${PARTICLE_SWEEP:-0}
+# 1 = level geometry that never moves or changes is kept on the graphics chip
+# from loading; each frame only the list of its visible triangles is sent.
+# 0 = every vertex is rebuilt and sent again every frame, as before.
+STATIC_WORLD=${STATIC_WORLD:-1}
+# How see-through surfaces (particles, sprites, glassy parts of models) are
+# ordered. look = grouped by look, as the original game's renderer does
+# (a handful of draws instead of hundreds; where two different effects
+# overlap, the nearer one may blend under the farther, as in the original);
+# depth = every triangle strictly back to front (Looking Glass's own way,
+# slow where there are many effects, e.g. the pond and the Hatter).
+TRANSPARENT_ORDER=${TRANSPARENT_ORDER:-look}
 # Music in the main menu before a game starts. auto = the menu soundtrack of
 # the original data (sound/music/intro.mus, the only one no level uses; log.txt
 # says which track played); 0 = silence; or a .mp3 / .mus path inside the game
@@ -56,25 +78,36 @@ WALK_STYLE=${WALK_STYLE:-original}
 # frames per second and where the frame time went (README explains the
 # fields). Costs very little speed. 0 = off.
 PLAY_PROFILE=${PLAY_PROFILE:-1}
-# 1 = benchmark: load the first level, draw BENCH_FRAMES frames with no input,
-# quit, and write the engine's timing report to the log. It does this once per
-# entry in BENCH_VARIANTS: "base" is the normal game, the others are
-# experiments that only exist in benchmarks (quarter = shade only the middle
-# quarter of the screen, simple_shader = plain world shader, no_transparent =
-# no transparent surfaces or effects; no_discard / no_lights / no_fog = the
-# full world shader without cut-out transparency / dynamic lights / fog;
-# keep_fog = the world shader keeps its fog maths even where the level has no
-# fog; legacy_shader = one world shader for everything, as before; slowgpu =
-# GPU_BOOST off for that run; nosync = GPU_SYNC off for that run, so the frame
-# time is what you get in play, but "gpu_wait" is not measured; nocache = send
-# every shader setting to the driver on every draw, as before; strict_order =
-# draw see-through additive effects strictly back to front, as before, instead
-# of grouping same-looking ones). Several can be combined with commas, e.g.
-# "no_lights,no_fog".
-# The picture may look wrong in them.
+# 1 = benchmark: for every scene in BENCH_SCENES, load the level, draw
+# BENCH_FRAMES frames with no input (every frame advances the game 0.05 s, so
+# 200 frames = 10 s of play), quit, and write the engine's timing report to
+# the log; at the end one "BENCH" summary line per scene. A scene is a level
+# name (its usual start, often its opening cutscene), "level:entrance" (for
+# example fortress1:fortress1_start2, the return visit), or
+# "level@x,y,z,angle" (Alice placed at those feet coordinates, facing that
+# map angle in degrees, without the opening cutscene). The default list
+# covers most worlds; the "@" places are next to the level's largest group
+# of enemies. About half a minute per scene.
+# BENCH_VARIANTS are experiments run on the first scene only: "base" is the
+# normal game, the others only exist in benchmarks (quarter = shade only the
+# middle quarter of the screen, simple_shader = plain world shader,
+# no_transparent = no transparent surfaces or effects; no_discard / no_lights
+# / no_fog = the full world shader without cut-out transparency / dynamic
+# lights / fog; keep_fog = the world shader keeps its fog maths even where the
+# level has no fog; legacy_shader = one world shader for everything, as
+# before; slowgpu = GPU_BOOST off for that run; nosync = GPU_SYNC off for that
+# run, so the frame time is what you get in play, but "gpu_wait" is not
+# measured; nocache = send every shader setting to the driver on every draw,
+# as before; strict_order = draw see-through additive effects strictly back to
+# front, as before, instead of grouping same-looking ones; sweep =
+# PARTICLE_SWEEP=1; oldshapes = FAST_MOVERS=0; nomerge = transparent
+# triangles of one look are not gathered into one draw; ropewake = ropes never
+# sleep; dynamic = STATIC_WORLD=0; depth = TRANSPARENT_ORDER=depth; noplanes = no splitting by water planes; cpu_skin = models posed on the processor). Several can be combined with
+# commas, e.g. "no_lights,no_fog". The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
-BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync nocache strict_order no_lights"}
+BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync cpu_skin"}
+BENCH_SCENES=${BENCH_SCENES:-"gvillage gvillage@-2860,3872,-96,-83 pandemonium pandemonium@-4604,-2580,608,46 fortress1 fortress2@-856,4256,384,-20 skool1@440,2720,80,113 wforest@2008,1304,216,-138 potears1@2616,-408,1456,-175 garden2@1448,-1304,-368,-176 hedge2@784,2724,1028,91 funhouse@1920,-3936,272,167 hatter1@-5080,1680,480,108 jlair1@-4616,3000,2112,-94 centipede1@1272,1512,-600,150 grounds2@-3280,64,592,-173"}
 # Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
 # the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
 GPU_SYNC=${GPU_SYNC:-1}
@@ -106,7 +139,7 @@ LOGFILE="$GAMEDIR/log.txt"
 [ "$BENCHMARK" = "1" ] && LOGFILE="$GAMEDIR/log-bench.txt"
 > "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE FAST_MOVERS=$FAST_MOVERS FORTRESS_SKY=$FORTRESS_SKY WALK_STYLE=$WALK_STYLE PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE HUD_SCALE=$HUD_SCALE GPU_SKIN=$GPU_SKIN FAST_MOVERS=$FAST_MOVERS PARTICLE_SWEEP=$PARTICLE_SWEEP STATIC_WORLD=$STATIC_WORLD TRANSPARENT_ORDER=$TRANSPARENT_ORDER FORTRESS_SKY=$FORTRESS_SKY WALK_STYLE=$WALK_STYLE PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -235,8 +268,9 @@ game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXT
   LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" MINIQUAD_BUFFER_REALLOC="$BUFFER_REALLOC"
   LOOKING_GLASS_LINUX_PAD=0 LOOKING_GLASS_RUN_TOGGLE="$RUN_TOGGLE"
   LOOKING_GLASS_MENU_MUSIC="$MENU_MUSIC" LOOKING_GLASS_FORTRESS_SKY="$FORTRESS_SKY" LOOKING_GLASS_WALK_STYLE="$WALK_STYLE"
-  LOOKING_GLASS_HINT_SCALE="$HINT_SCALE"
-  LOOKING_GLASS_CACHED_SHAPES="$FAST_MOVERS")
+  LOOKING_GLASS_HINT_SCALE="$HINT_SCALE" LOOKING_GLASS_HUD_SCALE="$HUD_SCALE" LOOKING_GLASS_GPU_SKIN="$GPU_SKIN"
+  LOOKING_GLASS_CACHED_SHAPES="$FAST_MOVERS" LOOKING_GLASS_PARTICLE_SWEEP="$PARTICLE_SWEEP"
+  LOOKING_GLASS_STATIC_WORLD="$STATIC_WORLD" LOOKING_GLASS_TRANSPARENT_ORDER="$TRANSPARENT_ORDER")
 [ "$LOOK_CURVE" != "1" ] && game_env+=(LOOKING_GLASS_STICK_LOOK="437.5,$LOOK_CURVE")
 game_args=(--data "$DATADIR")
 
@@ -248,37 +282,69 @@ run_game() {
 
 if [ "$BENCHMARK" = "1" ]; then
   rm -rf "$GAMEDIR/profile"
-  for variant in $BENCH_VARIANTS; do
-    diag=""
+  first_scene=${BENCH_SCENES%% *}
+  # One run: scene, variant (or "base"), number for the report folder.
+  bench_run() {
+    local scene="$1" variant="$2" n="$3" map entry="" at="" yaw="" args=()
+    map=${scene%%[@:]*}
+    case "$scene" in
+      *:*) entry=${scene#*:} ;;
+      *@*) at=${scene#*@}; IFS=, read -r ax ay az yaw <<< "$at"; at="$ax,$ay,$az" ;;
+    esac
+    args=(--map "$map")
+    [ -n "$entry" ] && args+=(--entry "$entry")
+    [ -n "$at" ] && args+=(--start-at "$at")
+    [ -n "$yaw" ] && args+=(--start-yaw "$yaw")
+    local diag="" sync="$GPU_SYNC" uniform_cache=1 sweep="$PARTICLE_SWEEP" shapes="$FAST_MOVERS"
     [ "$variant" != "base" ] && diag="$variant"
     case ",$variant," in
       *,slowgpu,*) gpu_boost_off ;;
       *) gpu_boost_on ;;
     esac
-    sync="$GPU_SYNC"
     case ",$variant," in *,nosync,*) sync=0 ;; esac
-    uniform_cache=1
     case ",$variant," in *,nocache,*) uniform_cache=0 ;; esac
+    case ",$variant," in *,sweep,*) sweep=1 ;; esac
+    case ",$variant," in *,oldshapes,*) shapes=0 ;; esac
+    merge=1; case ",$variant," in *,nomerge,*) merge=0 ;; esac
+    ropesleep=1; case ",$variant," in *,ropewake,*) ropesleep=0 ;; esac
+    staticw="$STATIC_WORLD"; case ",$variant," in *,dynamic,*) staticw=0 ;; esac
+    torder="$TRANSPARENT_ORDER"; case ",$variant," in *,depth,*) torder=depth ;; esac
+    planes=1; case ",$variant," in *,noplanes,*) planes=0 ;; esac
     start_gptokeyb
-    echo "BENCHMARK $variant start $(date +%T): gvillage, $BENCH_FRAMES frames"
-    # BENCH_DT: every frame advances the game by 0.05 s, so all variants show
+    echo "BENCHMARK $n $scene $variant start $(date +%T): $BENCH_FRAMES frames"
+    # BENCH_DT: every frame advances the game by 0.05 s, so all runs show
     # the same moments of the level however fast they run.
-    run_game "${game_env[@]}" LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile/$variant" \
+    run_game "${game_env[@]}" LOOKING_GLASS_FRAME_PROFILE="$GAMEDIR/profile/$n" \
       LOOKING_GLASS_GPU_SYNC="$sync" LOOKING_GLASS_BENCH_DT=0.05 LOOKING_GLASS_DIAG="$diag" \
-      MINIQUAD_UNIFORM_CACHE="$uniform_cache" \
-      "$GAMEDIR/looking-glass" "${game_args[@]}" --map gvillage --frames "$BENCH_FRAMES"
-    echo "BENCHMARK $variant end $(date +%T)"
+      MINIQUAD_UNIFORM_CACHE="$uniform_cache" LOOKING_GLASS_PARTICLE_SWEEP="$sweep" \
+      LOOKING_GLASS_CACHED_SHAPES="$shapes" LOOKING_GLASS_MERGE_TRANSPARENT="$merge" \
+      LOOKING_GLASS_ROPE_SLEEP="$ropesleep" LOOKING_GLASS_STATIC_WORLD="$staticw" \
+      LOOKING_GLASS_TRANSPARENT_ORDER="$torder" LOOKING_GLASS_TRANSPARENT_PLANES="$planes" \
+      "$GAMEDIR/looking-glass" "${game_args[@]}" "${args[@]}" --frames "$BENCH_FRAMES" 2>&1 \
+      | sed "s/^BENCH /BENCH $n $scene $variant /" | tee -a "$GAMEDIR/profile/summary.txt"
+    echo "BENCHMARK $n $scene $variant end $(date +%T)"
+  }
+  mkdir -p "$GAMEDIR/profile"
+  n=0
+  runs=()
+  for variant in $BENCH_VARIANTS; do
+    n=$((n + 1)); bench_run "$first_scene" "$variant" "$(printf %02d $n)"; runs+=("$(printf %02d $n) $first_scene $variant")
+  done
+  for scene in ${BENCH_SCENES#"$first_scene"}; do
+    n=$((n + 1)); bench_run "$scene" base "$(printf %02d $n)"; runs+=("$(printf %02d $n) $scene base")
   done
   echo "Engine timing report: per frame, median / 95th percentile / mean."
   echo "Plain names are milliseconds, names starting with n_ are counts."
   echo "frame_interval = whole frame; p01..p12 = the engine's work in order;"
   echo "gl_submit_* / driver_* = handing geometry to the graphics driver;"
   echo "gpu_wait* = waiting for the graphics chip; present = showing the frame."
-  for variant in $BENCH_VARIANTS; do
-    echo "=== REPORT $variant ==="
-    cat "$GAMEDIR/profile/$variant/gvillage.json" 2>/dev/null || echo "(no report written)"
+  for run in "${runs[@]}"; do
+    echo "=== REPORT $run ==="
+    cat "$GAMEDIR/profile/${run%% *}"/*.json 2>/dev/null || echo "(no report written)"
     echo
   done
+  echo "=== SUMMARY (run scene variant map: fps, frame mean/median/p95 ms, ...) ==="
+  grep "^BENCH " "$GAMEDIR/profile/summary.txt" 2>/dev/null || echo "(no summary lines)"
 else
   gpu_boost_on
   # PLAY_PROFILE: the timing profiler runs without waiting for the graphics

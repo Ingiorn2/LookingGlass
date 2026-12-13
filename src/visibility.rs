@@ -23,6 +23,14 @@ pub struct Visibility {
     stride: usize,
     clusters: usize,
     face_count: usize,
+    /// The visible-face table of the cluster asked for last: several views a
+    /// frame ask for the same one, and the camera stays in one cluster for
+    /// many frames.
+    face_cache: std::sync::Mutex<Option<(usize, std::sync::Arc<Vec<bool>>)>>,
+    /// For each box asked about, the clusters of the leaves it touches (a
+    /// static batch asks with the same box every frame), so `bounds` does not
+    /// scan every leaf of the map for every batch every frame.
+    box_cache: std::sync::Mutex<std::collections::HashMap<[u32; 6], Box<[u32]>>>,
 }
 impl Visibility {
     pub fn parse(
@@ -115,6 +123,7 @@ impl Visibility {
             stride,
             clusters,
             face_count,
+            ..Default::default()
         })
     }
     pub fn cluster(&self, eye: Vec3, planes: &[Plane]) -> Option<usize> {
@@ -137,8 +146,14 @@ impl Visibility {
         }
         None
     }
-    pub fn faces(&self, cluster: Option<usize>) -> Option<Vec<bool>> {
+    pub fn faces(&self, cluster: Option<usize>) -> Option<std::sync::Arc<Vec<bool>>> {
         let c = cluster.filter(|&c| c < self.clusters)?;
+        let mut cache = self.face_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached, faces)) = cache.as_ref() {
+            if *cached == c {
+                return Some(faces.clone());
+            }
+        }
         let mut visible = vec![false; self.face_count];
         for leaf in &self.leaves {
             if leaf.cluster >= 0 && self.sees(c, leaf.cluster as usize) {
@@ -147,6 +162,8 @@ impl Visibility {
                 }
             }
         }
+        let visible = std::sync::Arc::new(visible);
+        *cache = Some((c, visible.clone()));
         Some(visible)
     }
     fn sees(&self, from: usize, to: usize) -> bool {
@@ -156,17 +173,26 @@ impl Visibility {
         let Some(c) = cluster.filter(|&c| c < self.clusters) else {
             return true;
         };
-        let mut found = false;
-        for leaf in &self.leaves {
-            if leaf.cluster < 0 || !min.cmple(leaf.max).all() || !max.cmpge(leaf.min).all() {
-                continue;
-            }
-            found = true;
-            if self.sees(c, leaf.cluster as usize) {
-                return true;
-            }
+        let key = [min.x, min.y, min.z, max.x, max.y, max.z].map(f32::to_bits);
+        let mut cache = self.box_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 65536 {
+            // Moving boxes would otherwise grow it without end.
+            cache.clear();
         }
-        !found
+        let touched = cache.entry(key).or_insert_with(|| {
+            let mut clusters: Vec<u32> = self
+                .leaves
+                .iter()
+                .filter(|leaf| {
+                    leaf.cluster >= 0 && min.cmple(leaf.max).all() && max.cmpge(leaf.min).all()
+                })
+                .map(|leaf| leaf.cluster as u32)
+                .collect();
+            clusters.sort_unstable();
+            clusters.dedup();
+            clusters.into_boxed_slice()
+        });
+        touched.is_empty() || touched.iter().any(|&to| self.sees(c, to as usize))
     }
 }
 
@@ -197,6 +223,7 @@ mod tests {
             stride: 1,
             clusters: 2,
             face_count: 2,
+            ..Default::default()
         }
     }
     #[test]
@@ -208,7 +235,7 @@ mod tests {
         }];
         let c = v.cluster(Vec3::X, &planes);
         assert_eq!(c, Some(0));
-        assert_eq!(v.faces(c), Some(vec![true, false]));
+        assert_eq!(v.faces(c).as_deref(), Some(&vec![true, false]));
         assert!(!v.bounds(c, vec3(-9., -1., -1.), vec3(-2., 1., 1.)));
         assert!(v.bounds(c, vec3(-2., -1., -1.), vec3(2., 1., 1.)));
         assert_eq!(v.cluster(Vec3::X * 50., &planes), None);
