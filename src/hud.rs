@@ -256,8 +256,8 @@ impl Hud {
             return;
         }
         let (w, h) = (screen_width(), screen_height());
-        let s = (h / 900.).clamp(0.55, 4.).min(w / 900.);
-        let y = h - 64. * s - 385. * s;
+        let s = (h / 900.).clamp(0.55, 4.).min(w / 900.) * crate::ui::hud_scale();
+        let y = (h - 64. * s - 385. * s).max(8.);
         let weapon_rect = self.meter_icon_rect(24. * s, y, s, false);
         if let Some((kind, _)) = stats.active_power() {
             self.foldout_icon(
