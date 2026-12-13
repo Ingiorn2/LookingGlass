@@ -37,6 +37,9 @@ HINT_SCALE=${HINT_SCALE:-1.4}
 # Size of the health/Will bars and weapon panel (1 = as on a 900-pixel-high
 # screen scaled down; 0.5 to 3).
 HUD_SCALE=${HUD_SCALE:-1.4}
+# 1 = opaque model surfaces are posed and lit on the graphics chip; 0 = on
+# the processor, as before (benchmark variant cpu_skin compares).
+GPU_SKIN=${GPU_SKIN:-1}
 # 1 = collision of the village machinery (gears, platforms) is placed from a
 # shape prepared once (much faster). 0 = rebuilt from the map every step, as
 # the engine did originally. Only for comparing if something gets stuck there.
@@ -99,11 +102,11 @@ PLAY_PROFILE=${PLAY_PROFILE:-1}
 # front, as before, instead of grouping same-looking ones; sweep =
 # PARTICLE_SWEEP=1; oldshapes = FAST_MOVERS=0; nomerge = transparent
 # triangles of one look are not gathered into one draw; ropewake = ropes never
-# sleep; dynamic = STATIC_WORLD=0; depth = TRANSPARENT_ORDER=depth; noplanes = no splitting by water planes). Several can be combined with
+# sleep; dynamic = STATIC_WORLD=0; depth = TRANSPARENT_ORDER=depth; noplanes = no splitting by water planes; cpu_skin = models posed on the processor). Several can be combined with
 # commas, e.g. "no_lights,no_fog". The picture may look wrong in them.
 BENCHMARK=${BENCHMARK:-0}
 BENCH_FRAMES=${BENCH_FRAMES:-200}
-BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync dynamic"}
+BENCH_VARIANTS=${BENCH_VARIANTS:-"base nosync cpu_skin"}
 BENCH_SCENES=${BENCH_SCENES:-"gvillage gvillage@-2860,3872,-96,-83 pandemonium pandemonium@-4604,-2580,608,46 fortress1 fortress2@-856,4256,384,-20 skool1@440,2720,80,113 wforest@2008,1304,216,-138 potears1@2616,-408,1456,-175 garden2@1448,-1304,-368,-176 hedge2@784,2724,1028,91 funhouse@1920,-3936,272,167 hatter1@-5080,1680,480,108 jlair1@-4616,3000,2112,-94 centipede1@1272,1512,-600,150 grounds2@-3280,64,592,-173"}
 # Benchmark only: 1 = wait for the graphics chip at the end of every frame, so
 # the report shows how long it needs ("gpu_wait"). Frames get a bit slower.
@@ -136,7 +139,7 @@ LOGFILE="$GAMEDIR/log.txt"
 [ "$BENCHMARK" = "1" ] && LOGFILE="$GAMEDIR/log-bench.txt"
 > "$LOGFILE" && exec > >(tee "$LOGFILE") 2>&1
 echo "Device: $DEVICE_NAME ($DEVICE_ARCH), CFW: $CFW_NAME, screen: ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}"
-echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE HUD_SCALE=$HUD_SCALE FAST_MOVERS=$FAST_MOVERS PARTICLE_SWEEP=$PARTICLE_SWEEP STATIC_WORLD=$STATIC_WORLD TRANSPARENT_ORDER=$TRANSPARENT_ORDER FORTRESS_SKY=$FORTRESS_SKY WALK_STYLE=$WALK_STYLE PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
+echo "Settings: TEXTURE_MAX=$TEXTURE_MAX DRAWCALL_VERTICES=$DRAWCALL_VERTICES BUFFER_REALLOC=$BUFFER_REALLOC USE_ZRAM=$USE_ZRAM LOOK_CURVE=$LOOK_CURVE RUN_TOGGLE=$RUN_TOGGLE MENU_MUSIC=$MENU_MUSIC HINT_SCALE=$HINT_SCALE HUD_SCALE=$HUD_SCALE GPU_SKIN=$GPU_SKIN FAST_MOVERS=$FAST_MOVERS PARTICLE_SWEEP=$PARTICLE_SWEEP STATIC_WORLD=$STATIC_WORLD TRANSPARENT_ORDER=$TRANSPARENT_ORDER FORTRESS_SKY=$FORTRESS_SKY WALK_STYLE=$WALK_STYLE PLAY_PROFILE=$PLAY_PROFILE BENCHMARK=$BENCHMARK GPU_SYNC=$GPU_SYNC"
 free -m
 
 $ESUDO mkdir -p "$CONFDIR"
@@ -265,7 +268,7 @@ game_env=(LOOKING_GLASS_SETTINGS_DIR="$CONFDIR" LOOKING_GLASS_TEXTURE_MAX="$TEXT
   LOOKING_GLASS_DRAWCALL_VERTICES="$DRAWCALL_VERTICES" MINIQUAD_BUFFER_REALLOC="$BUFFER_REALLOC"
   LOOKING_GLASS_LINUX_PAD=0 LOOKING_GLASS_RUN_TOGGLE="$RUN_TOGGLE"
   LOOKING_GLASS_MENU_MUSIC="$MENU_MUSIC" LOOKING_GLASS_FORTRESS_SKY="$FORTRESS_SKY" LOOKING_GLASS_WALK_STYLE="$WALK_STYLE"
-  LOOKING_GLASS_HINT_SCALE="$HINT_SCALE" LOOKING_GLASS_HUD_SCALE="$HUD_SCALE"
+  LOOKING_GLASS_HINT_SCALE="$HINT_SCALE" LOOKING_GLASS_HUD_SCALE="$HUD_SCALE" LOOKING_GLASS_GPU_SKIN="$GPU_SKIN"
   LOOKING_GLASS_CACHED_SHAPES="$FAST_MOVERS" LOOKING_GLASS_PARTICLE_SWEEP="$PARTICLE_SWEEP"
   LOOKING_GLASS_STATIC_WORLD="$STATIC_WORLD" LOOKING_GLASS_TRANSPARENT_ORDER="$TRANSPARENT_ORDER")
 [ "$LOOK_CURVE" != "1" ] && game_env+=(LOOKING_GLASS_STICK_LOOK="437.5,$LOOK_CURVE")

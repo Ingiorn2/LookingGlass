@@ -1214,6 +1214,128 @@ fn skin_timed(mesh: &Mesh, clock: Option<f32>, alpha: f32) {
     );
 }
 
+/// Whether a material layer can be mapped by the skinned vertex shader: its
+/// texture coordinates are an affine function of the authored ones (worked
+/// out per draw) and its opacity does not depend on the view.
+fn gpu_layer(stage: &Stage) -> bool {
+    !stage.environment
+        && stage.vector_uv.is_none()
+        && stage.dot_alpha.is_none()
+        && !stage.mods.iter().any(|m| matches!(m, crate::materials::TcMod::Turb(_)))
+}
+/// The affine map of a layer's texture coordinates at `time`.
+fn uv_affine(stage: &Stage, time: f32) -> (Vec4, Vec4) {
+    let o = stage.uv(Vec2::ZERO, Vec3::ZERO, time);
+    let x = stage.uv(Vec2::X, Vec3::ZERO, time) - o;
+    let y = stage.uv(Vec2::Y, Vec3::ZERO, time) - o;
+    (vec4(x.x, y.x, x.y, y.y), vec4(o.x, o.y, 0., 0.))
+}
+/// Draws an opaque model surface skinned on the graphics chip (see
+/// `gpu_skin`). False when this surface or frame needs the CPU path, which
+/// the caller then takes.
+pub(crate) fn skin_gpu(
+    texture: Option<&Texture2D>,
+    buffers: &crate::gpu_skin::Buffers,
+    palette: &[Vec4],
+    origin: Vec4,
+    fullbright: bool,
+) -> bool {
+    if !active() || SKIN_OPACITY.with(|a| a.get()) < 1. {
+        return false;
+    }
+    let surface = texture.and_then(|t| {
+        SURFACES.with(|s| {
+            s.borrow()
+                .iter()
+                .rev()
+                .find(|(id, _)| *id == t.raw_miniquad_id())
+                .and_then(|(_, v)| v.upgrade())
+        })
+    });
+    let (time, appearance) = FRAME.with(|f| {
+        let f = f.borrow();
+        (f.time, f.appearance)
+    });
+    let default_stage;
+    let layers: Vec<(&Stage, Option<&Texture2D>)> = match &surface {
+        Some(surface) => {
+            if surface.transparent || !surface.layers.iter().all(|l| gpu_layer(&l.stage)) {
+                return false;
+            }
+            surface
+                .layers
+                .iter()
+                .map(|l| {
+                    let t = &l.textures[if l.stage.images.is_empty() { 0 } else { l.stage.frame(time) }];
+                    (&l.stage, Some(t))
+                })
+                .collect()
+        }
+        None => {
+            default_stage = Stage { alpha_test: 4, blend: Blend::Opaque, ..Default::default() };
+            vec![(&default_stage, texture)]
+        }
+    };
+    for (stage, layer_texture) in layers {
+        let lit = surface.is_none() || !stage.identity;
+        let Ok(p) = pass_at(
+            Mesh { vertices: Vec::new(), indices: Vec::new(), texture: layer_texture.cloned() },
+            stage,
+            true,
+            lit,
+            appearance,
+            time,
+        ) else {
+            continue;
+        };
+        let index = crate::render::blend_index(stage.blend)
+            + if stage.depth_equal { crate::render::BLEND_COUNT } else { 0 };
+        let Ok(material) = crate::render::skinned_material(index) else {
+            return false;
+        };
+        let (uv0, uv1) = uv_affine(stage, time);
+        let alpha = stage.opacity(Vec3::Z, Vec3::Z, 255);
+        material.set_uniform_array("SkinPalette", palette);
+        material.set_uniform("SkinOrigin", origin);
+        material.set_uniform("SkinUv0", uv0);
+        material.set_uniform("SkinUv1", uv1);
+        material.set_uniform("SkinColor", vec4(if fullbright { 1. } else { 0. }, 0., 0., alpha));
+        let p = Pass { material: material.clone(), ..p };
+        FRAME.with(|f| {
+            let f = f.borrow();
+            let m = &p.material;
+            f.atmosphere.apply(m, f.camera);
+            m.set_uniform("Fullbright", if f.fullbright { 1_f32 } else { 0. });
+            m.set_uniform("Lit", if p.lit { 1_f32 } else { 0. });
+            m.set_uniform("ClampUV", if p.clamp { 1_f32 } else { 0. });
+            m.set_uniform("Cutout", p.cutout);
+            m.set_uniform("CutoutReference", p.cutout_reference);
+            m.set_uniform("Gain", p.gain);
+            m.set_uniform("FogMode", p.fog);
+            m.set_uniform("SkyFade", 0_f32);
+            m.set_uniform("FxModel", 1_f32);
+            m.set_uniform(
+                "FxAppearance",
+                vec4(p.appearance.dissolve, if p.appearance.ghost { 1. } else { 0. }, p.appearance.power, 0.),
+            );
+            crate::lighting::apply(m, true, !f.fullbright && p.lit);
+            gl_use_material(m);
+            let gl = unsafe { get_internal_gl() };
+            gl.quad_gl.texture(p.mesh.texture.as_ref());
+            gl.quad_gl.draw_mode(DrawMode::Triangles);
+            gl.quad_gl.geometry_external(macroquad::ExternalGeometry {
+                vertex_buffer: buffers.vertex,
+                index_buffer: buffers.index,
+                indices: None,
+                count: buffers.count,
+            });
+        });
+        FRAME.with(|f| f.borrow_mut().retained.push((material, p.mesh.texture)));
+    }
+    crate::frame_profile::count("n_gpu_skin_surfaces", 1);
+    true
+}
+
 pub async fn check(assets: &mut Assets) -> Result<()> {
     use anyhow::ensure;
     std::fs::create_dir_all("private/render-fx")?;

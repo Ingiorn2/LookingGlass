@@ -2116,10 +2116,25 @@ fn draw_skin_deformed(
     skeleton: &Skeleton, meshes: &mut [Option<Mesh>], pose: &[Transform],
     transform: Transform, scale: f32, fullbright: bool, (bone_scales, alpha): (&[f32], f32),
 ) {
+    let gpu = bone_scales.is_empty()
+        && alpha >= 1.
+        && crate::gpu_skin::enabled()
+        && crate::render_fx::active();
     for (surface, mesh) in skeleton.surfaces.iter().zip(meshes) {
         let Some(mesh) = mesh else {
             continue;
         };
+        if gpu {
+            if let Some(buffers) = crate::gpu_skin::buffers(surface, pose) {
+                let (palette, origin) = crate::gpu_skin::palette(&buffers, pose, transform, scale);
+                let _part = crate::frame_profile::part("skin_gpu");
+                if crate::render_fx::skin_gpu(mesh.texture.as_ref(), &buffers, &palette, origin, fullbright) {
+                    continue;
+                }
+            }
+        }
+        let _part = crate::frame_profile::part("skin_cpu");
+        crate::frame_profile::count("n_cpu_skin_surfaces", 1);
         for (src, dst) in surface.vertices.iter().zip(&mut mesh.vertices) {
             let position = if bone_scales.is_empty() { src.position(pose) } else {
                 src.weights.iter().map(|w| pose[w.bone].point(w.offset * bone_scales[w.bone]) * w.amount).sum()

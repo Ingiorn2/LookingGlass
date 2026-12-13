@@ -2,6 +2,7 @@ mod acting;
 mod ambient_animation;
 mod animation_events;
 mod ant;
+mod gpu_skin;
 mod assets;
 mod audio;
 mod beyond;

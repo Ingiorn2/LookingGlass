@@ -52,6 +52,7 @@ jobs:
           grep -n "time_flush" vendor/macroquad/src/quad_gl.rs
           grep -n "MAX_PIPELINES: usize = 256" vendor/macroquad/src/quad_gl.rs
           grep -n "fn geometry_external" vendor/macroquad/src/quad_gl.rs
+          grep -n "SkinPalette" vendor/macroquad/src/quad_gl.rs
           grep -n "shader_cache: Vec::new()" vendor/macroquad/src/quad_gl.rs
 
       - name: Install Rust

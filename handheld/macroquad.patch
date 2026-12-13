@@ -12,7 +12,7 @@ index fe53e21..ea71ec3 100644
  use crate::{
      color::{colors::*, Color},
 diff --git a/src/quad_gl.rs b/src/quad_gl.rs
-index 79c24be..cffb4ea 100644
+index 79c24be..37ede6a 100644
 --- a/src/quad_gl.rs
 +++ b/src/quad_gl.rs
 @@ -36,6 +36,19 @@ struct DrawCall {
@@ -63,7 +63,42 @@ index 79c24be..cffb4ea 100644
              pipelines_amount: 0,
          };
  
-@@ -567,6 +583,11 @@ pub struct QuadGl {
+@@ -480,14 +496,28 @@ impl PipelinesStorage {
+         mut uniforms: Vec<UniformDesc>,
+         textures: Vec<String>,
+     ) -> GlPipeline {
++        // Handheld patch: a material with a "SkinPalette" uniform reads the
++        // skinned-model vertex layout (drawn only from caller-owned buffers
++        // with `geometry_external`).
++        let skinned = uniforms.iter().any(|u| u.name == "SkinPalette");
++        let standard = [
++            VertexAttribute::new("position", VertexFormat::Float3),
++            VertexAttribute::new("texcoord", VertexFormat::Float2),
++            VertexAttribute::new("color0", VertexFormat::Byte4),
++            VertexAttribute::new("normal", VertexFormat::Float4),
++        ];
++        let skin = [
++            VertexAttribute::new("texcoord", VertexFormat::Float2),
++            VertexAttribute::new("skinBones", VertexFormat::Float4),
++            VertexAttribute::new("skinW0", VertexFormat::Float4),
++            VertexAttribute::new("skinW1", VertexFormat::Float4),
++            VertexAttribute::new("skinW2", VertexFormat::Float4),
++            VertexAttribute::new("skinW3", VertexFormat::Float4),
++            VertexAttribute::new("skinNormal", VertexFormat::Float4),
++        ];
+         let pipeline = ctx.new_pipeline(
+             &[BufferLayout::default()],
+-            &[
+-                VertexAttribute::new("position", VertexFormat::Float3),
+-                VertexAttribute::new("texcoord", VertexFormat::Float2),
+-                VertexAttribute::new("color0", VertexFormat::Byte4),
+-                VertexAttribute::new("normal", VertexFormat::Float4),
+-            ],
++            if skinned { &skin[..] } else { &standard[..] },
+             shader,
+             params,
+         );
+@@ -567,6 +597,11 @@ pub struct QuadGl {
  
      batch_vertex_buffer: Vec<Vertex>,
      batch_index_buffer: Vec<u16>,
@@ -75,7 +110,7 @@ index 79c24be..cffb4ea 100644
  }
  
  impl QuadGl {
-@@ -602,6 +623,7 @@ impl QuadGl {
+@@ -602,6 +637,7 @@ impl QuadGl {
              batch_index_buffer: Vec::with_capacity(max_indices),
              max_vertices,
              max_indices,
@@ -83,7 +118,7 @@ index 79c24be..cffb4ea 100644
          }
      }
  
-@@ -633,12 +655,30 @@ impl QuadGl {
+@@ -633,12 +669,30 @@ impl QuadGl {
              shader_meta.images.push(texture.clone());
          }
  
@@ -118,7 +153,7 @@ index 79c24be..cffb4ea 100644
          Ok(self.pipelines.make_pipeline(
              ctx,
              shader,
-@@ -676,7 +716,12 @@ impl QuadGl {
+@@ -676,7 +730,12 @@ impl QuadGl {
          self.draw_calls_count = 0;
      }
  
@@ -131,7 +166,7 @@ index 79c24be..cffb4ea 100644
          let white_texture = self.white_texture;
  
          for _ in 0..self.draw_calls.len() - self.draw_calls_bindings.len() {
-@@ -728,6 +773,13 @@ impl QuadGl {
+@@ -728,6 +787,13 @@ impl QuadGl {
                  ctx.begin_default_pass(PassAction::Nothing);
              }
  
@@ -145,7 +180,7 @@ index 79c24be..cffb4ea 100644
              ctx.buffer_update(
                  bindings.vertex_buffers[0],
                  BufferSource::slice(
-@@ -742,6 +794,7 @@ impl QuadGl {
+@@ -742,6 +808,7 @@ impl QuadGl {
                          [dc.indices_start..(dc.indices_start + dc.indices_count)],
                  ),
              );
@@ -153,7 +188,7 @@ index 79c24be..cffb4ea 100644
  
              bindings.images[0] = dc.texture.unwrap_or(white_texture);
              bindings.images[1] = self
-@@ -770,7 +823,16 @@ impl QuadGl {
+@@ -770,7 +837,16 @@ impl QuadGl {
              } else {
                  ctx.apply_scissor_rect(0, 0, width as i32, height as i32);
              }
@@ -171,7 +206,7 @@ index 79c24be..cffb4ea 100644
  
              if let Some(ref uniforms) = dc.uniforms {
                  for i in 0..uniforms.len() {
-@@ -795,6 +857,7 @@ impl QuadGl {
+@@ -795,6 +871,7 @@ impl QuadGl {
              dc.indices_count = 0;
              dc.vertices_start = 0;
              dc.indices_start = 0;
@@ -179,7 +214,7 @@ index 79c24be..cffb4ea 100644
          }
  
          self.draw_calls_count = 0;
-@@ -937,6 +1000,7 @@ impl QuadGl {
+@@ -937,6 +1014,7 @@ impl QuadGl {
              self.draw_calls[self.draw_calls_count].pipeline = pip;
              self.draw_calls[self.draw_calls_count].render_pass = self.state.render_pass;
              self.draw_calls[self.draw_calls_count].capture = self.state.capture;
@@ -187,7 +222,7 @@ index 79c24be..cffb4ea 100644
              self.draw_calls[self.draw_calls_count].indices_start = self.batch_index_buffer.len();
              self.draw_calls[self.draw_calls_count].vertices_start = self.batch_vertex_buffer.len();
  
-@@ -955,6 +1019,20 @@ impl QuadGl {
+@@ -955,6 +1033,20 @@ impl QuadGl {
          dc.texture = self.state.texture;
      }
  

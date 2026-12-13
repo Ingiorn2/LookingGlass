@@ -537,7 +537,28 @@ fn strip_fog(source: &str) -> String {
 /// alpha test and no dissolve or ghost effect; `fog: false` the variant
 /// without fog maths, for frames without fog.
 fn world_material_variant(index: usize, cutouts: bool, fog: bool) -> Result<Rc<Material>> {
-    let key = index * 4 + usize::from(!cutouts) + 2 * usize::from(!fog);
+    world_material_full(index, cutouts, fog, false)
+}
+/// The world shader with the skinned-model vertex stage (see `gpu_skin`).
+pub(crate) fn skinned_material(index: usize) -> Result<Rc<Material>> {
+    thread_local! {
+        // Kept for good: these are used for a frame at a time, and building
+        // a shader each frame would be slow.
+        static KEEP: RefCell<BTreeMap<usize, Rc<Material>>> = RefCell::default();
+    }
+    if let Some(m) = KEEP.with(|k| k.borrow().get(&index).cloned()) {
+        return Ok(m);
+    }
+    // Shader slots are limited (64): models with rarer blends keep the CPU path.
+    anyhow::ensure!(KEEP.with(|k| k.borrow().len()) < 6, "No skinned shader slot left");
+    let m = world_material_full(index, true, true, true)?;
+    KEEP.with(|k| k.borrow_mut().insert(index, m.clone()));
+    let live = WORLD_MATERIALS.with(|c| c.borrow().values().filter(|w| w.strong_count() > 0).count());
+    println!("Skinned shader {index} ready; world shaders in use: {live}");
+    Ok(m)
+}
+fn world_material_full(index: usize, cutouts: bool, fog: bool, skinned: bool) -> Result<Rc<Material>> {
+    let key = index * 8 + usize::from(!cutouts) + 2 * usize::from(!fog) + 4 * usize::from(skinned);
     WORLD_MATERIALS.with(|cache| {
         if let Some(material) = cache.borrow().get(&key).and_then(Weak::upgrade) {
             return Ok(material);
@@ -567,10 +588,13 @@ fn world_material_variant(index: usize, cutouts: bool, fog: bool) -> Result<Rc<M
         ];
         uniforms.extend(crate::lighting::uniforms());
         uniforms.extend(crate::environment::uniforms());
+        if skinned {
+            uniforms.extend(crate::gpu_skin::uniforms());
+        }
         let material = Rc::new(
             load_material(
                 ShaderSource::Glsl {
-                    vertex: VERTEX,
+                    vertex: if skinned { crate::gpu_skin::VERTEX } else { VERTEX },
                     fragment: &fragment,
                 },
                 MaterialParams {
@@ -1401,6 +1425,8 @@ impl Scene {
         name: &str,
         difficulty: crate::powerups::Difficulty,
     ) -> Result<Self> {
+        // Models of the previous level go away with it.
+        crate::gpu_skin::clear();
         let mut map = Bsp::parse(&assets.read(&format!("maps/{name}.bsp"))?)
             .with_context(|| format!("Loading {name}"))?;
         map.difficulty = difficulty;
